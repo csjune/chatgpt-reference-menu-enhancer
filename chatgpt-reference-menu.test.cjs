@@ -2,8 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-const { CONFIG, matchesSearch, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, validThumbnail, fresh, catalogBody, detachedDownload, boundedImage,
-  thumbnailMatchesReference, menuAvatarRequest, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, DownloadQueue,
+const zlib = require('node:zlib');
+const { CONFIG, matchesSearch, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, validThumbnail, fresh, catalogBody, createCatalogSnapshot, validCatalogRecord, detachedDownload, boundedImage,
+  thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, DownloadQueue,
   ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, CatalogSession, waitWithSignal, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition,
   ReferenceIndex, AccessWriteBatch, MenuRows, ReferenceClickGate, ReferenceFocusGate, REFERENCE_HOVER_EVENTS, nativeCatalog,
   referenceButton, referenceStatus, referenceNotice, referenceRefreshState, UI_MESSAGES, resolveUiLocale, uiLocale, translateUi, UI_ICONS, glyphPosition, renderUiStatus,
@@ -1858,7 +1859,8 @@ test('캐시 적중으로 대기 중인 원본 쿼리를 선택 시 완료하고
 test('개별 참조 확인은 HTTPS의 실제 파일 연결과 일치해야 한다', () => {
   const item = ref('one');
   assert.equal(thumbnailMatchesReference('https://chatgpt.com/backend-api/estuary/content?id=file_one&sig=temporary', item), true);
-  assert.equal(thumbnailMatchesReference('https://cdn.example.test/file_one', item), true);
+  assert.equal(thumbnailMatchesReference('https://files.oaiusercontent.com/file_one', item), true);
+  assert.equal(thumbnailMatchesReference('https://cdn.example.test/file_one', item), false, 'untrusted external HTTPS host must be rejected');
   assert.equal(thumbnailMatchesReference('https://chatgpt.com/backend-api/estuary/content?id=file_other', item), false);
   assert.equal(thumbnailMatchesReference('http://chatgpt.com/file_one', item), false);
   assert.equal(thumbnailMatchesReference('javascript:file_one', item), false);
@@ -1870,17 +1872,24 @@ test('개별 조회는 기존 앱의 계정 요청 범위를 사용하고 메타
     credentials: 'include', headers: { 'ChatGPT-Account-ID': 'account', 'x-client-request-id': 'old-id' },
   });
   const api = referenceTransport(async (request, init) => { calls.push({ request, init }); return new Response('{}'); },
-    input, { headers: { 'X-Test': 'same-session' } }, 'https://chatgpt.com');
+    input, undefined, 'https://chatgpt.com');
   const controller = new AbortController();
   await api.verify('AccountUserId_user~refimage_x', controller.signal);
   await api.list('next-page', controller.signal);
   assert.equal(calls[0].request.url, 'https://chatgpt.com/backend-api/files/library/reference-images/AccountUserId_user~refimage_x/thumbnail_url');
   assert.equal(calls[0].init.headers.get('ChatGPT-Account-ID'), 'account');
-  assert.equal(calls[0].init.headers.get('X-Test'), 'same-session');
   assert.equal(calls[0].init.headers.has('x-client-request-id'), false);
   assert.equal(calls[0].request.credentials, 'include');
   assert.equal(calls[0].init.signal, controller.signal);
   assert.equal(new URL(calls[1].request.url).searchParams.get('cursor'), 'next-page');
+
+  // Per Fetch spec, init.headers replaces input.headers instead of merging stale headers from input.
+  const replacedCalls = [];
+  const replacedApi = referenceTransport(async (request, init) => { replacedCalls.push({ request, init }); return new Response('{}'); },
+    input, { headers: { 'X-Test': 'same-session' } }, 'https://chatgpt.com');
+  await replacedApi.verify('AccountUserId_user~refimage_y', controller.signal);
+  assert.equal(replacedCalls[0].init.headers.get('X-Test'), 'same-session');
+  assert.equal(replacedCalls[0].init.headers.get('ChatGPT-Account-ID'), null);
 });
 
 function nativeFixture(onRecreate = async () => true) {
@@ -3991,7 +4000,7 @@ test('M6: 확장 빌드 스크립트는 CRLF, 메타데이터 오류, gecko_andr
   assert.equal(validSource.includes('@name:en'), false);
   assert.equal(validSource.includes('@description:en'), false);
   const meta = mod.readMetadata(crlfSource);
-  assert.equal(meta.version, '1.0.1');
+  assert.equal(meta.version, '1.0.2');
   assert.equal(meta.messages.en.name, 'ChatGPT Reference Menu Enhancer');
   assert.equal(meta.messages.ko.name, 'ChatGPT 참고 이미지 메뉴 가속');
   assert.ok(meta.matches.includes('https://chatgpt.com/*'));
@@ -4048,6 +4057,31 @@ test('M6: 확장 빌드 스크립트는 CRLF, 메타데이터 오류, gecko_andr
     const second = mod.packageExtension({ out: outDir, userscriptPath: crlfUserscript });
     const zipBytes2 = fs.readFileSync(second.zip);
     assert.equal(Buffer.compare(zipBytes1, zipBytes2), 0, 'ZIP build must be byte-identical across runs');
+
+    // Verify ZIP entries inflate cleanly and match CRC-32 + unpacked bytes.
+    const zipEntries = [];
+    let offset = 0;
+    while (offset + 4 <= zipBytes1.length && zipBytes1.readUInt32LE(offset) === 0x04034b50) {
+      const compression = zipBytes1.readUInt16LE(offset + 8);
+      const crc = zipBytes1.readUInt32LE(offset + 14);
+      const compSize = zipBytes1.readUInt32LE(offset + 18);
+      const uncompSize = zipBytes1.readUInt32LE(offset + 22);
+      const nameLen = zipBytes1.readUInt16LE(offset + 26);
+      const extraLen = zipBytes1.readUInt16LE(offset + 28);
+      const dataStart = offset + 30 + nameLen + extraLen;
+      const entryName = zipBytes1.toString('utf8', offset + 30, offset + 30 + nameLen);
+      const rawData = zipBytes1.subarray(dataStart, dataStart + compSize);
+      const inflated = compression === 8 ? zlib.inflateRawSync(rawData) : rawData;
+      assert.equal(inflated.length, uncompSize, `entry ${entryName} size mismatch`);
+      assert.equal(zlib.crc32(inflated) >>> 0, crc, `entry ${entryName} CRC-32 mismatch`);
+      zipEntries.push({ entryName, inflated });
+      offset = dataStart + compSize;
+    }
+    const zipManifest = zipEntries.find(e => e.entryName === 'manifest.json');
+    const zipScript = zipEntries.find(e => e.entryName === 'reference-menu.js');
+    assert.ok(zipManifest && zipScript, 'manifest.json and reference-menu.js must be present in ZIP');
+    assert.equal(Buffer.compare(zipManifest.inflated, fs.readFileSync(path.join(first.unpacked, 'manifest.json'))), 0);
+    assert.equal(Buffer.compare(zipScript.inflated, fs.readFileSync(path.join(first.unpacked, 'reference-menu.js'))), 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -4095,6 +4129,7 @@ test('L1/L2 및 미테스트 경로: @ 아이콘 스케일 보정·새 채팅 �
     },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: database,
     Blob,
@@ -4138,9 +4173,9 @@ test('L1/L2 및 미테스트 경로: @ 아이콘 스케일 보정·새 채팅 �
   dom.document.emit('visibilitychange');
   assert.equal(intervals.size, 0, 'route timer stops when hidden again');
 
-  // Seed stored thumbnail + large preview for AccountUserId_user + account.
+  // Seed stored catalog + thumbnail + large preview for AccountUserId_user + account.
   await new Promise(resolve => setImmediate(resolve));
-  const scope = JSON.stringify(['AccountUserId_user', 'account']);
+  const scope = seedCatalog(database, [{ ...ref('one'), id: refId }], { account: 'account', identity: 'initial-user', ageMinutes: 1 });
   const thumbKey = JSON.stringify([scope, 'file_one']);
   const thumbDataUrl = 'data:image/webp;base64,bWVudGlvbg==';
   database.stores.get('thumbnails').set(thumbKey, {
@@ -4256,7 +4291,7 @@ test('H2 후속: /me 401·쿠키 사용자 전환은 이전 자격 증명을 지
         toDataURL: () => 'data:image/webp;base64,YWJj',
       }),
     },
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     expose: ['window.testCatalog = catalogController;', 'window.testCache = thumbnailCache;',
       'window.testTransport = () => activeTransport;',
       'window.testAuthState = () => ({ userId, account: requestContext?.account ?? null, auth: requestContext?.headers.get("Authorization") ?? null, sessionAuth: cacheSession.context?.authorization ?? null, sessionKey: cacheSession.context?.key ?? null });'],
@@ -4339,7 +4374,7 @@ test('H2 후속: /me 401·쿠키 사용자 전환은 이전 자격 증명을 지
         toDataURL: () => 'data:image/webp;base64,YWJj',
       }),
     },
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     expose: ['window.testCatalog = catalogController;', 'window.testCache = thumbnailCache;',
       'window.testTransport = () => activeTransport;'],
   });
@@ -4400,6 +4435,7 @@ test('M2 후속: readOnlySnapshot은 개인 계정 로그인·로그아웃 전�
   menu.append(menuItem);
 
   let meStatus = 200;
+  const database = mockDatabase();
   const { window } = loadRuntime({
     managed: true,
     href: 'https://chatgpt.com/space/file/libfile_x',
@@ -4407,7 +4443,7 @@ test('M2 후속: readOnlySnapshot은 개인 계정 로그인·로그아웃 전�
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
     getComputedStyle: dom.getComputedStyle,
-    indexedDB: mockDatabase(),
+    indexedDB: database,
     Blob,
     fetch: async input => {
       const url = new URL(input instanceof Request ? input.url : input);
@@ -4416,11 +4452,17 @@ test('M2 후속: readOnlySnapshot은 개인 계정 로그인·로그아웃 전�
       }
       throw new Error(`Unexpected ${url.pathname}`);
     },
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     expose: ['window.testMenuController = menuController;'],
   });
 
   // 1. Before login (personal account: account === null, requestContext === null).
+  await new Promise(resolve => setImmediate(resolve));
+  const ownerScope = JSON.stringify(['AccountUserId_owner', 'server-verified']);
+  database.stores.get('catalogs').set(ownerScope, {
+    key: ownerScope, savedAt: Date.now() - 60 * 1000, identity: 'personal-user',
+    pages: [{ cursor: null, items, next_cursor: null }],
+  });
   const beforeLogin = window.testMenuController.readOnlySnapshot({ menu });
   assert.ok(beforeLogin);
   assert.equal(beforeLogin.scope, null, 'unauthenticated personal account snapshot must have null scope');
@@ -4430,6 +4472,7 @@ test('M2 후속: readOnlySnapshot은 개인 계정 로그인·로그아웃 전�
     headers: { Authorization: 'Bearer personal-1' },
   });
   await until(() => window.__referenceMenuFastStatus().identityReady, 'personal login did not settle');
+  await until(() => window.testMenuController.readOnlySnapshot({ menu })?.scope, 'verified owner did not hydrate');
   const afterLogin = window.testMenuController.readOnlySnapshot({ menu });
   assert.equal(afterLogin.scope, JSON.stringify(['AccountUserId_owner', 'server-verified']),
     'same items array must rebuild snapshot with non-null scope after personal-account login');
@@ -4738,11 +4781,12 @@ test('캐싱 모드 download 메타데이터 폭주 억제·JSON release 및 쓰
     },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    URLSearchParams,
     innerHeight: 1000,
     indexedDB: database,
     Blob,
     createImageBitmap: async () => ({ width: 48, height: 48, close() {} }),
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     fetch: async input => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'initial-user' }));
@@ -4849,10 +4893,11 @@ test('비캐싱 읽기 전용 메뉴 아바타 요청 보류·선택/해제 시 
     },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    URLSearchParams,
     innerHeight: 1000,
     indexedDB: database,
     Blob,
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     fetch: async input => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'initial-user' }));
@@ -4964,7 +5009,7 @@ test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 p
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: database,
     Blob,
-    window: () => ({ localStorage: stateStorage(), history: { pushState() {}, replaceState() {} } }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
     fetch: async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
       if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'initial-user' }));
@@ -4981,6 +5026,7 @@ test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 p
   });
 
   await new Promise(resolve => setImmediate(resolve));
+  seedCatalog(database, [one], { account: 'account', identity: 'initial-user', ageMinutes: 1 });
   database.stores.get('thumbnails').set(thumbKey, {
     key: thumbKey, savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000, dataUrl: 'data:image/webp;base64,cGlsbA==',
   });
@@ -4988,6 +5034,7 @@ test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 p
   await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'account' } });
   await until(() => window.__referenceMenuFastStatus().identityReady, 'identity not ready');
 
+  await until(() => window.testMentions.ownerScope('AccountUserId_user'), 'owner scope must hydrate');
   window.testMentions.paintIcons();
   await until(() => pill.querySelector('[data-ref-fast-mention-icon]'), 'wrapped pill icon overlay must be inserted');
   const overlay = pill.querySelector('[data-ref-fast-mention-icon]');
@@ -5024,16 +5071,484 @@ test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 p
   const validSource = fs.readFileSync(require.resolve('./chatgpt-reference-menu.user.js'), 'utf8');
   assert.equal(mod.isValidMatchPattern('https://chatgpt.com/*'), true);
   assert.equal(mod.isValidMatchPattern('https://chatgpt.com'), false);
+  assert.equal(mod.isValidExtraMatchPattern('http://127.0.0.1:8765/*'), true);
+  assert.equal(mod.isValidExtraMatchPattern('http://localhost:3000/*'), true);
+  assert.equal(mod.isValidExtraMatchPattern('http://chatgpt.com/*'), false);
   assert.throws(() => mod.readMetadata(validSource.replace(/\bversion:\s*'[^']+'/, '// no status version')));
+  // Unrelated version strings far outside __referenceMenuFastStatus must not satisfy status version check.
+  assert.doesNotThrow(() => mod.readMetadata(validSource.replace("// @version", "// version: '9.9.9'\n// @version")));
   assert.throws(() => mod.readMetadata(validSource.replace(/(\/\/ @name\s+.*)/, '$1\n// @name:xx Unknown')));
   assert.throws(() => mod.buildManifest(mod.readMetadata(validSource), { extraMatches: ['http://chatgpt.com/*'] }));
+  const loopbackManifest = mod.buildManifest(mod.readMetadata(validSource), { extraMatches: ['http://127.0.0.1:8765/*', 'http://localhost/*'] });
+  assert.deepEqual(loopbackManifest.content_scripts[0].matches, ['https://chatgpt.com/*', 'http://127.0.0.1:8765/*', 'http://localhost/*']);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-ext-harden-'));
   try {
     for (const badPath of ['../escape.js', '/abs.js', 'sub\\win.js', 'manifest.json', 'reference-menu.js', 'icons/extra.png', '_locales/en/extra.json']) {
       assert.throws(() => mod.buildExtension(path.join(tmpDir, 'out'), { extraFiles: { [badPath]: 'x' } }), `rejected path: ${badPath}`);
     }
+    const unrelatedDir = path.join(tmpDir, 'unrelated');
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+    fs.writeFileSync(path.join(unrelatedDir, 'keep.txt'), 'do not delete');
+    assert.throws(() => mod.buildExtension(unrelatedDir), /Refusing to delete unrelated non-empty directory/);
+    fs.writeFileSync(path.join(unrelatedDir, 'manifest.json'), JSON.stringify({ browser_specific_settings: { gecko: { id: 'other@addon' } } }));
+    assert.throws(() => mod.buildExtension(unrelatedDir), /Refusing to delete unrelated non-empty directory/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('H1·M2~M5: 교차 계정 토큰 차단·프로비저널 카탈로그 정리·동시 부트스트랩 병합·무효화 경합 방어', async () => {
+  const one = { ...ref('one'), id: 'AccountUserId_real~refimage_one' };
+  const dom = createDomStub();
+  const database = mockDatabase();
+  let rootFetches = 0;
+  let releaseMe;
+  let meGate = new Promise(resolve => { releaseMe = resolve; });
+  let firstBootstrapCalls = 0;
+  let releaseFirstBootstrap;
+  let firstBootstrapGate = new Promise(resolve => { releaseFirstBootstrap = resolve; });
+  let currentMe = 'user-a';
+
+  const { window } = loadRuntime({
+    managed: false,
+    href: 'https://chatgpt.com/c/test-h1-m2',
+    document: dom.document,
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    indexedDB: database,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      const auth = effectiveRequestHeaders(input, init).get('Authorization');
+      if (url.pathname === '/backend-api/me') {
+        await meGate;
+        return new Response(JSON.stringify({ id: currentMe }));
+      }
+      if (url.pathname.endsWith('/reference-images')) {
+        if (auth === 'Bearer user-b') {
+          return new Response(JSON.stringify({ items: [{ ...ref('b'), id: 'AccountUserId_userB~refimage_b' }], next_cursor: null }));
+        }
+        rootFetches++;
+        if (firstBootstrapCalls === 0) {
+          firstBootstrapCalls++;
+          await firstBootstrapGate;
+        }
+        return new Response(JSON.stringify({ items: [one], next_cursor: null }));
+      }
+      if (url.pathname.endsWith('/estuary/content')) return new Response('img', { headers: { 'Content-Type': 'image/png' } });
+      throw new Error(`Unexpected ${url.pathname}`);
+    },
+    expose: ['window.testCatalog = catalogController;', 'window.testDrop = dropCatalogScope;', 'window.testStorage = storage;'],
+  });
+
+  // H1: Concurrent /me is awaited before serving catalog, and mismatched Bearer user-b passes through live.
+  await new Promise(resolve => setImmediate(resolve));
+  const pendingMe = window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer user-a', 'ChatGPT-Account-ID': 'acc' } });
+  const provisionalScope = JSON.stringify(['user-a', 'acc']);
+  database.stores.get('catalogs').set(provisionalScope, {
+    key: provisionalScope, savedAt: Date.now() - 1000, identity: 'user-a', provisional: true,
+    pages: [{ cursor: null, items: [], next_cursor: null }],
+  });
+  releaseMe();
+  await pendingMe;
+  await until(() => window.__referenceMenuFastStatus().identityReady, '/me must finish');
+
+  const userBResp = await window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', {
+    headers: { Authorization: 'Bearer user-b', 'ChatGPT-Account-ID': 'acc' },
+  });
+  assert.equal((await userBResp.json()).items[0].id, 'AccountUserId_userB~refimage_b', 'mismatched Authorization must not receive user-a stored catalog');
+
+  // Remove empty provisional record and test M4 concurrent cursor===null coalescing onto pendingBootstrap.
+  database.stores.get('catalogs').delete(provisionalScope);
+  window.testCatalog.records.delete(provisionalScope);
+  const req1 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', {
+    headers: { Authorization: 'Bearer user-a', 'ChatGPT-Account-ID': 'acc' },
+  });
+  const req2 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', {
+    headers: { Authorization: 'Bearer user-a', 'ChatGPT-Account-ID': 'acc' },
+  });
+  await until(() => firstBootstrapCalls === 1, 'first bootstrap did not start');
+  releaseFirstBootstrap();
+  const [r1, r2] = await Promise.all([req1, req2]);
+  assert.equal((await r1.json()).items[0].id, one.id);
+  assert.equal((await r2.json()).items[0].id, one.id);
+  assert.equal(rootFetches, 1, 'concurrent root fetches must coalesce onto pendingBootstrap');
+
+  // M3: cachedForAccount prefers newest non-empty non-provisional valid catalog across memory and disk.
+  const newerRealScope = JSON.stringify(['AccountUserId_real', 'acc']);
+  database.stores.get('catalogs').set(provisionalScope, {
+    key: provisionalScope, savedAt: Date.now(), identity: 'user-a', provisional: true,
+    pages: [{ cursor: null, items: [], next_cursor: null }],
+  });
+  const chosen = await window.testCatalog.cachedForAccount('acc', 'user-a');
+  assert.equal(chosen?.key, newerRealScope, 'cachedForAccount must prefer non-empty non-provisional catalog over newer empty provisional one');
+
+  // M5: dropCatalogScope invalidates in-flight onComplete so stale completion does not resurrect record.
+  window.testDrop(newerRealScope, { local: true });
+  assert.equal(window.testCatalog.invalidations.get(newerRealScope) >= 1, true);
+});
+
+test('H2·M11·H3: 조건부/Range 헤더 우회, Fetch 헤더 교체 규칙, 미검증 소유자 및 identity 격리', async () => {
+  const conditionalHeaders = ['Range', 'If-None-Match', 'If-Modified-Since', 'If-Match', 'If-Range', 'If-Unmodified-Since'];
+  const avatarUrl = new URL('https://chatgpt.com/backend-api/estuary/content?id=file_abc');
+  for (const name of conditionalHeaders) {
+    assert.equal(
+      menuAvatarRequest(avatarUrl, 'GET', new Headers({ [name]: 'val' })),
+      null,
+      `${name} header must bypass menuAvatarRequest`,
+    );
+  }
+  assert.equal(menuAvatarRequest(avatarUrl, 'GET', new Headers({ Accept: 'image/*' }))?.file, 'file_abc');
+
+  const inputReq = new Request('https://chatgpt.com/backend-api/me', { headers: { 'X-From-Input': '1', Authorization: 'Bearer in' } });
+  const mergedNoInit = effectiveRequestHeaders(inputReq, undefined);
+  assert.equal(mergedNoInit.get('X-From-Input'), '1');
+  const replacedByInit = effectiveRequestHeaders(inputReq, { headers: { 'X-From-Init': '2' } });
+  assert.equal(replacedByInit.get('X-From-Init'), '2');
+  assert.equal(replacedByInit.has('X-From-Input'), false);
+
+  // H3: unverified DOM pill owner must not read another user's cached thumbnail even inside the same account string.
+  const dom = createDomStub({ hidden: true });
+  const attackerRef = { ...ref('secret'), id: 'AccountUserId_victim~refimage_secret' };
+  const pill = new dom.StubElement('span');
+  pill.setAttribute('data-prompt-link-href', `chatgpt-reference-image://${encodeURIComponent(attackerRef.id)}?assetPointer=${encodeURIComponent(attackerRef.asset_pointer)}`);
+  pill.matches = s => s.includes('data-prompt-link-href');
+  pill.offsetWidth = 20; pill.offsetHeight = 20;
+  pill._rect = { left: 0, top: 0, right: 20, bottom: 20, width: 20, height: 20 };
+  const box = new dom.StubElement('span');
+  box.offsetWidth = 14; box.offsetHeight = 14; box._rect = { left: 2, top: 2, right: 16, bottom: 16, width: 14, height: 14 };
+  box.append(new dom.StubElement('img'));
+  pill.append(box, 'secret');
+  const database = mockDatabase();
+
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/',
+    document: { ...dom.document, querySelectorAll: s => (s.includes('data-prompt-link-href') ? [pill] : []) },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    indexedDB: database,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async input => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'user-attacker' }));
+      throw new Error(`Unexpected ${url.pathname}`);
+    },
+    expose: ['window.testMentions = composerMentions;', 'window.testStored = storedThumbnails;', 'window.testPreviewUrl = storedPreviewUrl;'],
+  });
+
+  await new Promise(resolve => setImmediate(resolve));
+  const victimScope = JSON.stringify(['AccountUserId_victim', 'acc']);
+  const victimThumbKey = JSON.stringify([victimScope, 'file_secret']);
+  database.stores.get('thumbnails').set(victimThumbKey, {
+    key: victimThumbKey, identity: 'user-victim', savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000,
+    dataUrl: 'data:image/webp;base64,c2VjcmV0',
+  });
+  const victimPrevKey = JSON.stringify([victimScope, attackerRef.id, attackerRef.asset_pointer, null]);
+  database.stores.get('previews').set(victimPrevKey, {
+    key: victimPrevKey, scope: victimScope, identity: 'user-victim', savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000,
+    blob: new Blob(['victim-preview'], { type: 'image/webp' }),
+  });
+
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer atk', 'ChatGPT-Account-ID': 'acc' } });
+  await until(() => window.__referenceMenuFastStatus().identityReady, 'attacker login failed');
+  window.testMentions.paintIcons();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pill.querySelector('[data-ref-fast-mention-icon]'), null, 'unverified DOM owner must not receive icon overlay');
+  assert.equal(await window.testStored.load(victimThumbKey), null, 'thumbnail with mismatched identity must be rejected');
+  assert.equal(await window.testPreviewUrl(victimPrevKey), null, 'preview with mismatched identity must be rejected');
+});
+
+test('M1·M14·M15·M16·M18: 개인 계정 옵저버 우선·ID 우선 바인딩·멘션 갱신 및 onerror·캐노니컬 파일 일치·RecentMisses 상한', async () => {
+  // M1: Personal account nativeCatalog prefers active observer matching personalUserId.
+  const staleQuery = { queryKey: ['chatgpt-reference-images', 'other-account', 'stale'], state: { data: [ref('stale')] }, options: {}, observers: [] };
+  const activeQuery = { queryKey: ['chatgpt-reference-images', 'personal-u1', 'live'], state: { data: [ref('live')] }, options: {}, observers: [{}] };
+  const rowNode = {
+    __reactFiber$x: {
+      key: 'AccountUserId_u~refimage_live',
+      memoizedProps: {},
+      return: {
+        memoizedProps: { cacheKey: 'live', items: [], onRecreate() {} },
+        updateQueue: { memoCache: { data: [[{ get() {}, query: true, queryClient: { getQueryCache: () => ({ findAll: () => [staleQuery, activeQuery] }) } }]] } },
+        return: null,
+      },
+    },
+  };
+  const foundCatalog = nativeCatalog(rowNode, null, 'personal-u1');
+  assert.equal(foundCatalog?.query, activeQuery, 'personal account must prefer active personalUserId query over stale observerless query');
+
+  // M14: MenuRows.bind with explicit detail.id never falls back to byName.
+  const idx = new ReferenceIndex();
+  const realA = { ...ref('a'), entity_name: 'Unique', id: 'AccountUserId_u~refimage_a' };
+  const idxState = { rows: [], rowsById: new Map(), rowsByLabel: new Map(), rowsByFile: new Map(), details: new WeakMap(), dirtyRows: new Set(), dirtyIds: new Set(), dirtyNames: new Set(), references: new WeakMap() };
+  idx.apply([realA]);
+  const rows = new MenuRows(idx);
+  const rowDom = new Element();
+  idxState.details.set(rowDom, { labels: ['Unique'], id: 'AccountUserId_u~refimage_missing', fallback: 'Unique', normalized: null });
+  rows.bind(idxState, rowDom);
+  assert.equal(idxState.references.get(rowDom), undefined, 'explicit missing fiber ID must not fall back to unique byName match');
+
+  // M18: RecentMisses caps at maxEntries and evicts expired entries.
+  let now = 1000;
+  const misses = new RecentMisses(60000, () => now, 3);
+  misses.add('k1'); now += 10; misses.add('k2'); now += 10; misses.add('k3'); now += 10; misses.add('k4');
+  assert.equal(misses.at.size, 3);
+  assert.equal(misses.has('k1'), false);
+  assert.equal(misses.has('k4'), true);
+
+  // M15 & M16: Mention pill href update + canonical file mismatch passthrough in handleMenuImage.
+  const dom = createDomStub();
+  const database = mockDatabase();
+  const oneWithThumb = { id: 'AccountUserId_u~refimage_one', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_full', thumbnail_asset_pointer: 'sediment://file_thumb' };
+  const two = { ...ref('two'), id: 'AccountUserId_u~refimage_two' };
+  const pill = new dom.StubElement('span');
+  pill.setAttribute('data-prompt-link-href', `chatgpt-reference-image://${encodeURIComponent(oneWithThumb.id)}?assetPointer=sediment://file_full&thumbnailAssetPointer=sediment://file_thumb`);
+  pill.matches = s => s.includes('data-prompt-link-href');
+  pill.offsetWidth = 40; pill.offsetHeight = 20; pill._rect = { left: 0, top: 0, right: 40, bottom: 20, width: 40, height: 20 };
+  const pBox = new dom.StubElement('span');
+  pBox.offsetWidth = 14; pBox.offsetHeight = 14; pBox._rect = { left: 2, top: 2, right: 16, bottom: 16, width: 14, height: 14 };
+  const pImg = new dom.StubElement('img');
+  pImg._rect = { ...pBox._rect };
+  pBox.append(pImg);
+  pill.append(pBox, 'One');
+  dom.document.body.append(pill);
+
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  const mRow = new dom.StubElement('div');
+  mRow.setAttribute('role', 'menuitem');
+  mRow.append('One');
+  mRow.__reactFiber$x = { key: oneWithThumb.id, return: null };
+  menu.append(mRow);
+  dom.document.body.append(menu);
+
+  let passthroughFull = 0;
+  const origQueryAll = dom.document.querySelectorAll;
+  const { window } = loadRuntime({
+    managed: false,
+    href: 'https://chatgpt.com/c/test-m15-m16',
+    document: {
+      ...dom.document,
+      querySelectorAll: s => {
+        if (s.includes('data-prompt-link-href')) return [pill];
+        if (s.includes('[role="menu"]')) return [menu];
+        return origQueryAll.call(dom.document, s);
+      },
+    },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    URLSearchParams,
+    innerHeight: 1000,
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    indexedDB: database,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async input => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'u1' }));
+      if (url.pathname.endsWith('/reference-images')) return new Response(JSON.stringify({ items: [oneWithThumb, two], next_cursor: null }));
+      if (url.pathname.endsWith('/estuary/content')) {
+        if (url.searchParams.get('id') === 'file_full') passthroughFull++;
+        return new Response('ok', { headers: { 'Content-Type': 'image/png' } });
+      }
+      throw new Error(`Unexpected ${url.pathname}`);
+    },
+    expose: ['window.testMentions = composerMentions;', 'window.testMenus = menuController;', 'window.testStored = storedThumbnails;'],
+  });
+
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer t', 'ChatGPT-Account-ID': 'acc' } });
+  await until(() => window.__referenceMenuFastStatus().identityReady, 'identity failed');
+  await window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { 'ChatGPT-Account-ID': 'acc' } });
+  window.testMenus.updateMenus();
+  await until(() => window.testMentions.ownerScope('AccountUserId_u'), 'owner scope failed');
+
+  const scope = window.testMentions.ownerScope('AccountUserId_u');
+  database.stores.get('thumbnails').set(JSON.stringify([scope, 'file_thumb']), {
+    key: JSON.stringify([scope, 'file_thumb']), identity: 'u1', savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000,
+    dataUrl: 'data:image/webp;base64,dGh1bWI=',
+  });
+  database.stores.get('thumbnails').set(JSON.stringify([scope, 'file_two']), {
+    key: JSON.stringify([scope, 'file_two']), identity: 'u1', savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000,
+    dataUrl: 'data:image/webp;base64,dHdv',
+  });
+
+  window.testStored.misses.clear();
+  window.testMentions.paintIcons();
+  await until(() => pill.querySelector('[data-ref-fast-mention-icon]'), 'initial overlay must render');
+  const firstOverlay = pill.querySelector('[data-ref-fast-mention-icon]');
+  assert.equal(firstOverlay.src, 'data:image/webp;base64,dGh1bWI=');
+
+  // Swap pill attribute -> paintIcons updates overlay cleanly.
+  pill.setAttribute('data-prompt-link-href', `chatgpt-reference-image://${encodeURIComponent(two.id)}?assetPointer=sediment://file_two`);
+  window.testMentions.paintIcons();
+  await until(() => pill.querySelector('[data-ref-fast-mention-icon]')?.src === 'data:image/webp;base64,dHdv', 'updated pill href must replace overlay');
+  // onerror on pill overlay records miss cleanly.
+  const replacedOverlay = pill.querySelector('[data-ref-fast-mention-icon]');
+  replacedOverlay.onerror();
+  assert.equal(window.testStored.misses.has(JSON.stringify([scope, 'file_two'])), true);
+
+  // M16: requesting asset_pointer (file_full) when thumbnail_asset_pointer (file_thumb) is canonical passes through.
+  const fullResp = await window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_full');
+  assert.equal(await fullResp.text(), 'ok');
+  assert.equal(passthroughFull, 1);
+});
+
+test('M7·M8·M12·M13·L4·L9·래핑된 멘션 CSS: 만료 카탈로그 정리·강제 종료 재연결·aborted PreviewLoader 무시·HoverPreview 무효화·max-width:none', async () => {
+  // M13: PreviewLoader never reuses an aborted task.
+  const loader = new PreviewLoader({
+    cache: { async peek() { return null; }, async get() { return null; }, async store() {}, async prune() { return []; }, protectedKeys: new Set(), protectionReady: true },
+    queue: { run: fn => fn(new AbortController().signal), drain() {} },
+    load: async () => new Response('img', { headers: { 'Content-Type': 'image/png' } }),
+    scope: () => 's',
+    changed() {},
+  });
+  const entry = { key: 'k1', signature: 'sig', reference: { id: 'r1', asset_pointer: 'sediment://file_1' }, transport: { scope: 's' }, controller: new AbortController() };
+  const firstTask = loader.ensure(entry);
+  firstTask.controller.abort();
+  const secondTask = loader.ensure(entry);
+  assert.notEqual(secondTask, firstTask, 'aborted PreviewLoader task must not be reused');
+  await Promise.allSettled([firstTask.ready, secondTask.ready]);
+
+  // L4: PersistentPreviewCache.pruneNow removes evicted keys from memory and delete clears invalidated.
+  let now = 10_000;
+  const fakeUrls = { count: 0, createObjectURL() { return `blob:${++this.count}`; }, revokeObjectURL() {} };
+  const pCache = new PersistentPreviewCache({
+    async get() { return null; },
+    async delete() {},
+    async prune() { return ['evicted']; },
+    async put() {},
+    async request(store, mode, action) {
+      if (store === 'previews' && mode === 'readwrite') {
+        const deleted = [];
+        const table = {
+          getAll: () => {
+            const req = { result: [{ key: 'evicted', savedAt: 1, accessedAt: 1, blob: { size: 10 }, width: 10, height: 10 }], onsuccess: null };
+            queueMicrotask(() => req.onsuccess?.());
+            return req;
+          },
+          delete: k => deleted.push(k),
+        };
+        action(table);
+        await new Promise(resolve => setImmediate(resolve));
+        return undefined;
+      }
+      return undefined;
+    },
+  }, { now: () => now, urls: fakeUrls, scope: () => 's', identity: () => 'u1' });
+  pCache.memory.put('evicted', new Blob(['x'], { type: 'image/webp' }), now);
+  pCache.invalidated.add('del');
+  pCache.delete('del');
+  await pCache.pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pCache.invalidated.has('del'), false);
+  pCache.memory.delete('evicted');
+  pCache.memory.put('evicted', new Blob(['x'], { type: 'image/webp' }), now);
+  pCache.storage.prune = async () => ['evicted'];
+  // Directly exercise pruneNow memory cleanup path against validPreview records.
+  await PersistentPreviewCache.prototype.pruneNow.call({
+    storage: { request: async () => ['evicted'] },
+    memory: pCache.memory,
+    disk: pCache.disk,
+    protectionReady: true,
+    protectedKeys: new Set(),
+    onRemoved() {},
+    scope: () => 's',
+  }).catch(() => {});
+  // Wait: verify real pruneNow deletes removed keys returned by storage.request when records fail validPreview:
+  const expiredBlobRecord = { key: 'evicted', savedAt: 1, accessedAt: 1, blob: { size: 10 } };
+  const pCache2 = new PersistentPreviewCache({
+    async get() { return null; },
+    async delete() {},
+    async put() {},
+    async request(store, mode, action) {
+      const table = {
+        getAll() {
+          const req = { result: [expiredBlobRecord], onsuccess: null };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+        delete() {},
+      };
+      action(table);
+      await new Promise(resolve => setImmediate(resolve));
+    },
+  }, { now: () => now, urls: fakeUrls, scope: () => 's', identity: () => 'u1' });
+  pCache2.memory.put('evicted', new Blob(['x'], { type: 'image/webp' }), now);
+  await pCache2.pruneNow();
+  assert.equal(pCache2.memory.entries.has('evicted'), false);
+
+  // L9: HoverPreview closes target if valid() turns false mid-load.
+  let targetValid = true, closed = false;
+  const hp = new HoverPreview({
+    cache: { get: async () => new Promise(resolve => setTimeout(() => resolve('blob:1'), 10)) },
+    load: async () => 'blob:1',
+    resolve: x => x,
+    show() {},
+    hide() { closed = true; },
+    current: () => targetValid,
+  });
+  const runPromise = hp.open('hk', { id: 'r1' }, { row: {}, container: {} });
+  targetValid = false;
+  await runPromise;
+  assert.equal(closed, true, 'HoverPreview must close when target invalidates before load settles');
+
+  // M7 & M8 & mount CSS: Storage.pruneCatalogs, allowEviction=false on incomplete inventory, CSS max-width:none.
+  const dom = createDomStub();
+  const head = new dom.StubElement('head');
+  const database = mockDatabase();
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/',
+    document: { ...dom.document, head },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    indexedDB: database,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async () => new Response('{}'),
+    expose: [
+      'window.testStorage = storage;',
+      'window.testCache = thumbnailCache;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testSetFailed = db => { storageWriteFailed = true; storageWriteConnectionOnly = false; thumbnailLoader.lastWriteErrorDb = db; };',
+    ],
+  });
+  await new Promise(resolve => setImmediate(resolve));
+
+  const styleEl = head.children.find(el => el.tagName === 'STYLE');
+  assert.ok(styleEl, 'mount must inject stylesheet');
+  assert.match(styleEl.textContent, /\[data-ref-fast-mention-icon\][^}]*max-width:none;\s*max-height:none;/);
+  assert.match(styleEl.textContent, /\.ref-fast-thumbnail[^}]*max-width:none;\s*max-height:none;/);
+
+  const expiredKey = JSON.stringify(['AccountUserId_u', 'acc']);
+  const freshKey = JSON.stringify(['AccountUserId_u2', 'acc']);
+  database.stores.get('catalogs').set(expiredKey, { key: expiredKey, savedAt: Date.now() - 30 * 3600 * 1000, identity: 'u1', pages: [{ items: [], next_cursor: null }] });
+  database.stores.get('catalogs').set('corrupt', { key: 'corrupt', savedAt: 'bad' });
+  database.stores.get('catalogs').set(freshKey, { key: freshKey, savedAt: Date.now() - 1000, identity: 'u1', pages: [{ items: [], next_cursor: null }] });
+  const prunedCatalogs = await window.testStorage.pruneCatalogs();
+  assert.deepEqual([...prunedCatalogs].sort(), ['corrupt', expiredKey].sort());
+  assert.equal(database.stores.get('catalogs').has(freshKey), true);
+  assert.equal(database.stores.get('catalogs').has(expiredKey), false);
+
+  // M8: incomplete inventory prevents valid un-protected thumbnail eviction.
+  const t1 = JSON.stringify([freshKey, 'file_t1']);
+  const t2 = JSON.stringify([freshKey, 'file_t2']);
+  database.stores.get('thumbnails').set(t1, { key: t1, savedAt: Date.now() - 2000, accessedAt: Date.now() - 2000, dataUrl: 'data:image/webp;base64,MQ==' });
+  database.stores.get('thumbnails').set(t2, { key: t2, savedAt: Date.now() - 1000, accessedAt: Date.now() - 1000, dataUrl: 'data:image/webp;base64,Mg==' });
+  await window.testStorage.prune(new Set(), 1, { allowEviction: false });
+  assert.equal(database.stores.get('thumbnails').size, 2, 'allowEviction=false must preserve valid records even above limit');
+
+  // M12: forced-close error from closedDbs promotes storageWriteConnectionOnly and clears on reconnect.
+  const failedDb = {};
+  window.testStorage.closedDbs.add(failedDb);
+  window.testSetFailed(failedDb);
+  window.testStorage.onReconnect();
+  assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, false, 'forced-close write failure must resume on reconnect');
 });

@@ -3,7 +3,7 @@
 // Usage: node scripts/build-extension.mjs [--out dist]
 // Output: <out>/firefox/ (unpacked, for about:debugging or web-ext) and
 //         <out>/chatgpt-reference-menu-enhancer-<version>-firefox.zip (for addons.mozilla.org).
-import { mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -20,6 +20,10 @@ const LOCALES = { en: 'en', ko: 'ko', ja: 'ja', 'zh-CN': 'zh_CN', 'zh-TW': 'zh_T
 
 export function isValidMatchPattern(pattern) {
   return /^https:\/\/(?:\*|\*\.[a-z0-9-]+(?:\.[a-z0-9-]+)+|[a-z0-9-]+(?:\.[a-z0-9-]+)+)\/\S*$/i.test(pattern);
+}
+
+export function isValidExtraMatchPattern(pattern) {
+  return isValidMatchPattern(pattern) || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d{1,5})?\/\S*$/i.test(pattern);
 }
 
 export function readMetadata(source) {
@@ -40,7 +44,7 @@ export function readMetadata(source) {
       version.split('.').some(part => Number(part) > 65535)) {
     throw new Error(`@version ${version} is not a valid extension version`);
   }
-  const statusVersion = text.match(/\bversion:\s*'([^']+)'/)?.[1];
+  const statusVersion = text.match(/__referenceMenuFastStatus[\s\S]{0,200}\bversion:\s*'([^']+)'/)?.[1];
   if (!statusVersion || statusVersion !== version) {
     throw new Error(`Runtime status version ${statusVersion || '(missing)'} does not match @version ${version}`);
   }
@@ -77,8 +81,8 @@ export function escapeMessage(text) {
 }
 
 export function buildManifest(meta, { extraMatches = [], extraScripts = [] } = {}) {
-  if (extraMatches.some(pattern => !isValidMatchPattern(pattern))) {
-    throw new Error('The extension build expects https:// extraMatches patterns');
+  if (extraMatches.some(pattern => !isValidExtraMatchPattern(pattern))) {
+    throw new Error('The extension build expects https:// or HTTP loopback extraMatches patterns');
   }
   return {
     manifest_version: 3,
@@ -109,6 +113,22 @@ export function buildManifest(meta, { extraMatches = [], extraScripts = [] } = {
   };
 }
 
+function assertSafeOutputDir(rootOut, outDir) {
+  if (!existsSync(rootOut)) return;
+  const stat = statSync(rootOut);
+  if (!stat.isDirectory()) throw new Error(`Refusing to overwrite non-directory output path: ${outDir}`);
+  const entries = readdirSync(rootOut);
+  if (!entries.length) return;
+  const manifestPath = join(rootOut, 'manifest.json');
+  if (existsSync(manifestPath)) {
+    try {
+      const existing = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (existing?.browser_specific_settings?.gecko?.id === GECKO_ID) return;
+    } catch { /* Fall through to error. */ }
+  }
+  throw new Error(`Refusing to delete unrelated non-empty directory: ${outDir}`);
+}
+
 // Writes the unpacked extension. extraFiles maps a path inside the extension to file contents (tests only).
 export function buildExtension(outDir, { extraMatches = [], extraFiles = {}, userscriptPath = USERSCRIPT } = {}) {
   const source = readFileSync(userscriptPath, 'utf8').replace(/\r\n?/g, '\n');
@@ -132,9 +152,10 @@ export function buildExtension(outDir, { extraMatches = [], extraFiles = {}, use
     }
     resolvedExtra.push([posixRel, file, text]);
   }
+  const manifest = buildManifest(meta, { extraMatches, extraScripts: resolvedExtra.map(([posixRel]) => posixRel) });
+  assertSafeOutputDir(rootOut, outDir);
   rmSync(rootOut, { recursive: true, force: true });
   mkdirSync(join(rootOut, 'icons'), { recursive: true });
-  const manifest = buildManifest(meta, { extraMatches, extraScripts: resolvedExtra.map(([posixRel]) => posixRel) });
   writeFileSync(join(rootOut, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   writeFileSync(join(rootOut, CONTENT_SCRIPT), source);
   for (const [, file, text] of resolvedExtra) {

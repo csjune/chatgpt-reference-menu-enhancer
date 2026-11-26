@@ -10,7 +10,7 @@
 // @name:pt-BR         Menu de referências aprimorado para ChatGPT
 // @name:ru            Улучшенное меню референсов ChatGPT
 // @namespace          local.chatgpt.reference-menu
-// @version            1.0.1
+// @version            1.0.2
 // @description        Adds reference-name search, cached thumbnails and larger previews to ChatGPT image reference menus.
 // @description:ko     ChatGPT 이미지 참고 자료 메뉴에 이름 검색·썸네일 캐시·큰 미리보기를 추가합니다.
 // @description:ja     ChatGPT の画像参照メニューに、参照名の検索、サムネイルのキャッシュ、大きなプレビューを追加します。
@@ -690,11 +690,19 @@ SOFTWARE.
 
   const OPENAI_CDN_HOST = /(^|\.)(oaiusercontent\.com|openaiusercontent\.com)$/i;
   const OPENAI_SAS_FILE_PATH = /(?:^|\/)files\/(?:[0-9a-f]+_)?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})(?=\/|$)/gi;
+  const CONDITIONAL_AVATAR_HEADERS = ['range', 'if-none-match', 'if-modified-since', 'if-match', 'if-range', 'if-unmodified-since'];
+
+  function isAllowedReferenceImageUrl(parsed, origin = null) {
+    if (!parsed || parsed.protocol !== 'https:') return false;
+    if (origin && parsed.origin === origin && parsed.pathname === '/backend-api/estuary/content') return true;
+    if (parsed.hostname === 'chatgpt.com' && parsed.pathname === '/backend-api/estuary/content') return true;
+    return OPENAI_CDN_HOST.test(parsed.hostname);
+  }
 
   function thumbnailMatchesReference(url, reference) {
     try {
       const parsed = new URL(url);
-      if (parsed.protocol !== 'https:') return false;
+      if (!isAllowedReferenceImageUrl(parsed)) return false;
       const pointers = [reference?.asset_pointer, reference?.thumbnail_asset_pointer].filter(Boolean);
       const expectedFiles = new Set(pointers.map(fileKey).filter(Boolean));
       if (!expectedFiles.size) return false;
@@ -713,8 +721,9 @@ SOFTWARE.
     } catch { return false; }
   }
 
-  function menuAvatarRequest(url, method) {
+  function menuAvatarRequest(url, method, headers = null) {
     if (method !== 'GET') return null;
+    if (headers && CONDITIONAL_AVATAR_HEADERS.some(name => headers.has(name))) return null;
     if (url.pathname === '/backend-api/estuary/content') {
       const file = contentKey(url);
       return file ? { file, kind: 'image' } : null;
@@ -736,6 +745,11 @@ SOFTWARE.
     'content-type', 'content-length', 'content-encoding',
   ];
 
+  function effectiveRequestHeaders(input, init) {
+    if (init?.headers !== undefined) return new Headers(init.headers);
+    return new Headers(input instanceof Request ? input.headers : undefined);
+  }
+
   function cleanRequestHeaders(headers) {
     const clean = new Headers(headers);
     for (const name of TRANSIENT_REQUEST_HEADERS) clean.delete(name);
@@ -744,13 +758,14 @@ SOFTWARE.
 
   function referenceTransport(fetcher, input, init, origin) {
     const source = input instanceof Request ? input : null;
-    let headers = cleanRequestHeaders(source?.headers);
-    cleanRequestHeaders(init?.headers).forEach((value, key) => headers.set(key, value));
+    const headers = cleanRequestHeaders(effectiveRequestHeaders(input, init));
+    const credentials = init?.credentials ?? source?.credentials ?? 'include';
     // Kept only in this document, just like the app's ordinary request headers.
     // Never persist authentication, signed content URLs or request traces.
-    const get = (url, signal) => fetcher(new Request(url, source || { credentials: 'include' }), {
-      ...init, headers: new Headers(headers), method: 'GET', body: undefined, signal,
-    });
+    const get = (url, signal) => {
+      const reqInit = { ...init, credentials, headers: new Headers(headers), method: 'GET', body: undefined, signal: signal ?? null };
+      return fetcher(new Request(url, reqInit), reqInit);
+    };
     return {
       // A rotated token replaces only Authorization; the list request's other headers stay as they were.
       setAuthorization: value => { if (value) headers.set('Authorization', value); },
@@ -758,10 +773,10 @@ SOFTWARE.
       content: (value, signal) => {
         const url = new URL(value);
         if (url.origin === origin && url.pathname === '/backend-api/estuary/content') return get(url, signal);
-        if (url.protocol !== 'https:' || !OPENAI_CDN_HOST.test(url.hostname)) {
+        if (!isAllowedReferenceImageUrl(url, origin)) {
           throw new Error('Unsupported reference image host');
         }
-        return fetcher(url.href, { method: 'GET', credentials: 'omit', referrerPolicy: 'no-referrer', signal });
+        return fetcher(url.href, { method: 'GET', credentials: 'omit', referrerPolicy: 'no-referrer', signal: signal ?? null });
       },
       list: (cursor, signal) => {
         const url = new URL(LIST_PATH, origin);
@@ -1164,13 +1179,20 @@ SOFTWARE.
   }
 
   // The provider's memo cache holds the react-query scope; its query cache holds the reference list for this provider.
-  function referenceQuery(fiber, props, accountId) {
+  function referenceQuery(fiber, props, accountId, personalUserId = null) {
     const scope = (fiber.updateQueue?.memoCache?.data || []).flat().find(value =>
       value && typeof value.get === 'function' && value.queryClient && value.query);
     if (!scope?.queryClient?.getQueryCache) return null;
     const queries = scope.queryClient.getQueryCache().findAll({ queryKey: ['chatgpt-reference-images'] });
-    const query = queries.find(query => query.queryKey.length === 3 && query.queryKey[2] === props.cacheKey &&
-      (accountId === null || query.queryKey[1] === accountId));
+    const matches = queries.filter(query => {
+      if (query.queryKey.length !== 3 || query.queryKey[2] !== props.cacheKey) return false;
+      if (accountId === undefined) return true;
+      if (accountId === null) {
+        return !query.queryKey[1] || (personalUserId ? query.queryKey[1] === personalUserId : true);
+      }
+      return query.queryKey[1] === accountId;
+    });
+    const query = matches.find(candidate => candidate.observers?.length > 0) || matches[0] || null;
     return query ? { query, scope } : null;
   }
 
@@ -1254,9 +1276,27 @@ SOFTWARE.
 
   // Keys looked up without a result are not retried for a while.
   class RecentMisses {
-    constructor(lifetime = 60000, now = Date.now) { this.lifetime = lifetime; this.now = now; this.at = new Map(); }
-    has(key) { const at = this.at.get(key); return at !== undefined && this.now() - at < this.lifetime; }
-    add(key) { this.at.set(key, this.now()); }
+    constructor(lifetime = 60000, now = Date.now, maxEntries = 2000) {
+      this.lifetime = lifetime; this.now = now; this.maxEntries = maxEntries; this.at = new Map();
+    }
+    has(key) {
+      const at = this.at.get(key);
+      if (at === undefined) return false;
+      if (this.now() - at < this.lifetime) return true;
+      this.at.delete(key);
+      return false;
+    }
+    add(key) {
+      const current = this.now();
+      this.at.delete(key);
+      this.at.set(key, current);
+      if (this.at.size > this.maxEntries) {
+        for (const [entryKey, recordedAt] of this.at) {
+          if (current - recordedAt >= this.lifetime || this.at.size > this.maxEntries) this.at.delete(entryKey);
+          else break;
+        }
+      }
+    }
     delete(key) { this.at.delete(key); }
     clear() { this.at.clear(); }
   }
@@ -1292,19 +1332,19 @@ SOFTWARE.
     return !props.items.some(item => item.reference_image_id === referenceId);
   }
 
-  function nativeCatalog(node, accountId) {
+  function nativeCatalog(node, accountId, personalUserId = null) {
     for (let fiber = reactFiber(node), depth = 0; fiber && depth < FIBER_DEPTH; fiber = fiber.return, depth++) {
       const props = referenceProvider(fiber);
-      const found = props && referenceQuery(fiber, props, accountId);
+      const found = props && referenceQuery(fiber, props, accountId, personalUserId);
       if (found) return { ...found, cacheKey: props.cacheKey };
     }
     return null;
   }
 
-  function nativeSelection(row, accountId) {
+  function nativeSelection(row, accountId, personalUserId = null) {
     const { fiber, props, referenceId } = rowFiberInfo(row);
     if (!props || !referenceId || props.items.some(item => item.reference_image_id === referenceId)) return null; // Edit entries keep the native flow.
-    const found = referenceQuery(fiber, props, accountId);
+    const found = referenceQuery(fiber, props, accountId, personalUserId);
     if (!found) return null;
     const { query, scope } = found;
     const current = Array.isArray(query.state.data) ? query.state.data : [];
@@ -1374,7 +1414,9 @@ SOFTWARE.
         }
         signal?.addEventListener('abort', cancel, { once: true });
         this.queued.add(job);
-        this.drain();
+        if (this.active < this.limit && (this.activeBackground < this.backgroundLimit || foreground())) {
+          this.drain();
+        }
       });
     }
 
@@ -1517,7 +1559,11 @@ SOFTWARE.
       const key = previewKey(scope, reference), old = this.references.get(reference.id);
       this.inventory.register([reference]);
       if (old?.key !== key) {
-        if (old) { this.tasks.get(old.key)?.controller.abort(); this.cache.protectedKeys.delete(old.key); }
+        if (old) {
+          const oldTask = this.tasks.get(old.key);
+          if (oldTask) { oldTask.controller.abort(); this.tasks.delete(old.key); }
+          this.cache.protectedKeys.delete(old.key);
+        }
         const entry = { key, reference, transport, signature: previewKey('', reference) };
         this.references.set(reference.id, entry); this.cache.protectedKeys.add(key);
       } else { old.reference = reference; old.transport = transport; }
@@ -1536,7 +1582,9 @@ SOFTWARE.
       if (scope !== this.scope()) return;
       const ids = new Set(references.map(reference => reference.id));
       for (const [id, entry] of this.references) if (!ids.has(id)) {
-        this.tasks.get(entry.key)?.controller.abort(); this.references.delete(id); this.cache.protectedKeys.delete(entry.key);
+        const stale = this.tasks.get(entry.key);
+        if (stale) { stale.controller.abort(); this.tasks.delete(entry.key); }
+        this.references.delete(id); this.cache.protectedKeys.delete(entry.key);
       }
       this.inventory.finish(references); this.cache.protectionReady = true;
       if (this.paused?.cacheStorageOperation === 'read') {
@@ -1549,7 +1597,8 @@ SOFTWARE.
       this.cache.prune().catch(() => {}); this.changed();
     }
     ensure(entry, override = null) {
-      if (this.tasks.has(entry.key)) return this.tasks.get(entry.key);
+      const existing = this.tasks.get(entry.key);
+      if (existing && !existing.controller.signal.aborted) return existing;
       let resolve, reject;
       const ready = new Promise((yes, no) => { resolve = yes; reject = no; }); ready.catch(() => {});
       const task = { controller: new AbortController(), ready, resolve, reject, started: false,
@@ -1587,7 +1636,9 @@ SOFTWARE.
           for (const other of this.references.values()) if (this.inventory.items.get(other.reference.id)?.status !== 'ready') {
             // Unchecked/aborted jobs are pending, not image failures.
             const pending = this.tasks.get(other.key);
-            if (pending && pending !== task) { pending.reject(error); pending.controller.abort(); }
+            if (pending && pending !== task) {
+              pending.reject(error); pending.controller.abort(); this.tasks.delete(other.key);
+            }
           }
         } else if (error?.name !== 'AbortError') this.inventory.mark(entry.signature, 'failed');
       }).finally(() => {
@@ -1625,6 +1676,7 @@ SOFTWARE.
     resumeAfterReconnect() {
       if (!this.paused?.cacheConnectionFailure) return false;
       this.paused = null;
+      for (const [k, task] of this.tasks) if (task.controller.signal.aborted) this.tasks.delete(k);
       for (const entry of this.references.values()) {
         const status = this.inventory.items.get(entry.reference.id)?.status;
         if (status === 'failed' && this.storageFailed.has(entry.key)) this.inventory.mark(entry.signature, 'pending');
@@ -1760,7 +1812,10 @@ SOFTWARE.
         if (this.controller === controller) this.failedStart = null;
       }, () => {
         // Startup failure leaves caching idle until the next open, token rotation, chat or account.
-        if (this.controller === controller) { this.running = false; this.controller = null; this.failedStart = attempt; }
+        if (this.controller === controller) {
+          this.running = false; this.controller = null; this.failedStart = attempt;
+          this.cancel();
+        }
       }).finally(() => this.changed());
     }
   }
@@ -1865,8 +1920,9 @@ SOFTWARE.
     }
     bind(state, row) {
       const detail = state.details.get(row);
-      const ref = (detail.id ? this.index.byId.get(detail.id) : null) ||
-        detail.labels.map(label => this.index.byName.get(label)).find(refs => refs?.length === 1)?.[0] || null;
+      const ref = detail.id
+        ? (this.index.byId.get(detail.id) || null)
+        : (detail.labels.map(label => this.index.byName.get(label)).find(refs => refs?.length === 1)?.[0] || null);
       const previous = state.references.get(row) || null;
       if (previous === ref && detail.normalized !== null) return false;
       this.unbind(state, row);
@@ -2152,9 +2208,10 @@ SOFTWARE.
 
   // Persistent Blobs are independent of the document-local object URLs used to display them.
   class PersistentPreviewCache {
-    constructor(storage, { scope, resize = resizePreview, diskLimit = CONFIG.hoverDiskEntries, diskMaxBytes = CONFIG.hoverDiskBytes, ...options }) {
+    constructor(storage, { scope, identity = () => null, resize = resizePreview, diskLimit = CONFIG.hoverDiskEntries, diskMaxBytes = CONFIG.hoverDiskBytes, ...options }) {
       this.storage = storage;
       this.scope = scope;
+      this.identity = identity;
       this.resize = resize;
       this.memory = new PreviewCache(options);
       this.disk = { limit: diskLimit, maxBytes: diskMaxBytes, maxEntryBytes: Math.min(this.memory.maxBytes, diskMaxBytes),
@@ -2278,7 +2335,7 @@ SOFTWARE.
         if (generation !== this.generation || scope !== this.scope() || version !== this.versions.get(key)) {
           throw new DOMException('Preview superseded', 'AbortError');
         }
-        const record = { key, scope, savedAt, accessedAt: savedAt, ...resized, processing: PREVIEW_PROCESSING };
+        const record = { key, scope, identity: this.identity?.() ?? null, savedAt, accessedAt: savedAt, ...resized, processing: PREVIEW_PROCESSING };
         if (!scope || scope !== this.scope() || !validPreview(record, this.disk)) throw new Error('Invalid large preview');
         if (!processedPreview(record)) throw new Error('Invalid resized preview');
         this.invalidated.delete(key);
@@ -2312,16 +2369,20 @@ SOFTWARE.
     delete(key) {
       this.memory.delete(key);
       this.writes.delete(key);
-      this.versions.set(key, (this.versions.get(key) || 0) + 1);
+      const version = (this.versions.get(key) || 0) + 1;
+      this.versions.set(key, version);
       this.invalidated.add(key);
       this.onRemoved([key]);
-      void this.enqueue(() => this.storage.delete('previews', key)).catch(() => {});
+      void this.enqueue(() => this.storage.delete('previews', key)).catch(() => {}).finally(() => {
+        if ((this.versions.get(key) || 0) === version) this.invalidated.delete(key);
+      });
     }
     clear() {
       this.generation++;
       this.memory.clear();
       this.reads.clear();
       this.writes.clear();
+      this.invalidated.clear();
       void this.accessWrites.flush();
       this.accessWrites.clear();
     }
@@ -2344,7 +2405,13 @@ SOFTWARE.
             removed.push(record.key); table.delete(record.key); count--; bytes -= record.blob.size;
           }
         };
-      }).then(() => { if (removed.length) this.onRemoved(removed); return removed; });
+      }).then(() => {
+        if (removed.length) {
+          for (const key of removed) this.memory.delete(key);
+          this.onRemoved(removed);
+        }
+        return removed;
+      });
     }
     prune() {
       return this.enqueue(() => this.pruneNow());
@@ -2372,18 +2439,24 @@ SOFTWARE.
         if (this.resolve) {
           const url = await this.resolve(target.key, target.reference, target.controller.signal, target.context);
           if (this.valid(target)) display('ready', url);
+          else if (this.target === target) this.close();
           return;
         }
         let url = await this.cache.get(target.key, target.controller.signal);
-        if (!this.valid(target)) return;
+        if (!this.valid(target)) { if (this.target === target) this.close(); return; }
         if (!url) {
           const blob = await this.load(target.reference, target.controller.signal, target.context);
-          if (!this.valid(target)) return;
+          if (!this.valid(target)) { if (this.target === target) this.close(); return; }
           url = await this.cache.put(target.key, blob, undefined, target.controller.signal);
         }
         if (this.valid(target)) display('ready', url);
+        else if (this.target === target) this.close();
       } catch (error) {
-        if (error?.name !== 'AbortError') { if (this.valid(target)) display('error'); return; }
+        if (error?.name !== 'AbortError') {
+          if (this.valid(target)) display('error');
+          else if (this.target === target) this.close();
+          return;
+        }
         // A store "superseded" by another writer of the same preview: show what that writer stored.
         const stored = this.valid(target) && !target.context?.stored ?
           await Promise.resolve().then(() => this.cache.get(target.key, target.controller.signal)).catch(() => null) : null;
@@ -2430,8 +2503,29 @@ SOFTWARE.
     };
   }
 
+  function validCatalogRecord(record, { expectedScope = null, expectedIdentity = null } = {}) {
+    try {
+      if (!record || typeof record.key !== 'string' || !Array.isArray(record.pages)) return false;
+      if (!fresh(record, CONFIG.catalogHours * HOUR)) return false;
+      const [owner, storedAccount] = JSON.parse(record.key);
+      if (typeof owner !== 'string' || !owner || typeof storedAccount !== 'string' || !storedAccount) return false;
+      if (expectedScope && record.key !== expectedScope) return false;
+      if (expectedIdentity && record.identity !== expectedIdentity) return false;
+      const items = [];
+      for (const page of record.pages) {
+        if (!page || !Array.isArray(page.items) || (page.next_cursor != null && typeof page.next_cursor !== 'string')) return false;
+        for (const item of page.items) {
+          if (!cleanReference(item)) return false;
+          items.push(item);
+        }
+      }
+      if (items.length && verifiedOwner(items) !== owner) return false;
+      return true;
+    } catch { return false; }
+  }
+
   if (typeof window === 'undefined' && typeof module === 'object' && module !== null && module.exports) {
-    module.exports = { CONFIG, UI_MESSAGES, UI_ICONS, ReferenceFocusGate, renderUiStatus, glyphPosition, resolveUiLocale, uiLocale, translateUi, matchesSearch, searchWords, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, fresh, validThumbnail, catalogBody, createCatalogSnapshot, detachedDownload, boundedImage, thumbnailMatchesReference, menuAvatarRequest, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, nativeCatalog, referenceButton, referenceStatus, referenceNotice, referenceRefreshState, ReferenceClickGate, patchReactProps, REFERENCE_HOVER_EVENTS, mentionReferenceId, mentionHighlighted, highlightedMention, mentionImagePointers, referenceOwner, mentionIconBox, referencePill, RecentMisses, ReferenceIndex, DownloadQueue, ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, conversationIdFromPath, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, AccessWriteBatch, MenuRows, CatalogSession, waitWithSignal, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition };
+    module.exports = { CONFIG, UI_MESSAGES, UI_ICONS, ReferenceFocusGate, renderUiStatus, glyphPosition, resolveUiLocale, uiLocale, translateUi, matchesSearch, searchWords, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, fresh, validThumbnail, catalogBody, createCatalogSnapshot, validCatalogRecord, detachedDownload, boundedImage, thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, nativeCatalog, referenceButton, referenceStatus, referenceNotice, referenceRefreshState, ReferenceClickGate, patchReactProps, REFERENCE_HOVER_EVENTS, mentionReferenceId, mentionHighlighted, highlightedMention, mentionImagePointers, referenceOwner, mentionIconBox, referencePill, RecentMisses, ReferenceIndex, DownloadQueue, ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, conversationIdFromPath, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, AccessWriteBatch, MenuRows, CatalogSession, waitWithSignal, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition };
     return;
   }
   if (window.top !== window || window.__referenceMenuFastInstalled) return;
@@ -2443,6 +2537,7 @@ SOFTWARE.
       this.settled = new Map();
       this.retries = new Map();
       this.readChecks = new Set();
+      this.closedDbs = new WeakSet();
       this.sequence = 0;
       this.lastFailure = null;
       // One connection at a time. A failed open, a newer schema elsewhere or a browser-closed connection
@@ -2489,11 +2584,16 @@ SOFTWARE.
       });
     }
 
-    // Requests inside the backoff window fail fast with the last open error; the probe (`probe`) ignores it.
+    // Requests inside the backoff window fail fast with a clone of the last open error; the probe (`probe`) ignores it.
     connect(probe = false) {
       if (this.db) return Promise.resolve(this.db);
       if (this.opening) return this.opening;
-      if (!probe && this.openError && Date.now() < this.retryAt) return Promise.reject(this.openError);
+      if (!probe && this.openError && Date.now() < this.retryAt) {
+        const err = new Error(this.openError.message, { cause: this.openError });
+        err.name = this.openError.name;
+        err.cacheConnectionFailure = true;
+        return Promise.reject(err);
+      }
       this.opening = this.openDatabase().then(db => {
         this.opening = null; this.db = db; this.openError = null; this.reopenDelay = 0;
         clearTimeout(this.reopenTimer); this.reopenTimer = null;
@@ -2507,12 +2607,16 @@ SOFTWARE.
           CONFIG.storageReopenMaxSeconds * 1000);
         this.retryAt = Date.now() + this.reopenDelay;
         this.scheduleReopen(this.reopenDelay);
-        throw error;
+        const err = new Error(error.message, { cause: error });
+        err.name = error.name;
+        err.cacheConnectionFailure = true;
+        throw err;
       });
       return this.opening;
     }
 
     disconnect(db) {
+      if (db) this.closedDbs.add(db);
       if (this.db !== db) return;
       this.db = null; this.lost = true; this.openError = null; this.retryAt = 0;
       // The next request reopens at once; the probe recovers paused caching when nothing else asks.
@@ -2563,7 +2667,20 @@ SOFTWARE.
             settled = true;
             clearTimeout(timer);
             if (error) {
-              if (this.db !== db && error && typeof error === 'object') error.cacheConnectionFailure = true;
+              const quota = error?.name === 'QuotaExceededError' || /quota/i.test(String(error?.message || ''));
+              if (this.db === db && !quota) {
+                let closing = false;
+                try { db.transaction(store, 'readonly').abort(); }
+                catch (probeErr) { if (probeErr?.name === 'InvalidStateError') closing = true; }
+                if (closing) {
+                  error.cacheConnectionFailure = true;
+                  this.disconnect(db);
+                }
+              }
+              if (this.db !== db && error && typeof error === 'object' && !quota) {
+                error.cacheConnectionFailure = true;
+              }
+              if (error && typeof error === 'object' && !quota) error.cacheStorageDb = db;
               reject(error);
             } else resolve(request?.result);
           };
@@ -2607,7 +2724,7 @@ SOFTWARE.
     put(store, value) { return this.request(store, 'readwrite', table => table.put(value)); }
     delete(store, key) { return this.request(store, 'readwrite', table => table.delete(key)); }
 
-    async prune(protectedKeys = new Set(), maxThumbnails = CONFIG.maxThumbnails) {
+    async prune(protectedKeys = new Set(), maxThumbnails = CONFIG.maxThumbnails, { allowEviction = true } = {}) {
       const removed = [];
       await this.request('thumbnails', 'readwrite', table => {
         const request = table.getAll();
@@ -2617,6 +2734,7 @@ SOFTWARE.
             if (usableThumbnail(record)) valid.push(record);
             else { removed.push(record.key); table.delete(record.key); }
           }
+          if (!allowEviction) return;
           valid.sort((a, b) => (a.accessedAt || a.savedAt) - (b.accessedAt || b.savedAt));
           let extra = Math.max(0, valid.length - Math.max(maxThumbnails, protectedKeys.size));
           for (const record of valid) {
@@ -2630,13 +2748,29 @@ SOFTWARE.
       });
       return removed;
     }
+
+    async pruneCatalogs(validator = record => validCatalogRecord(record)) {
+      const removed = [];
+      await this.request('catalogs', 'readwrite', table => {
+        const request = table.getAll();
+        request.onsuccess = () => {
+          for (const record of request.result || []) {
+            if (validator(record)) continue;
+            removed.push(record.key);
+            table.delete(record.key);
+          }
+        };
+      });
+      return removed;
+    }
   }
 
   // Catalog pages, incremental indexes and memory snapshots.
   class CatalogController {
     constructor() {
       this.index = new ReferenceIndex();
-      this.collectedSessions = new Map(); // Last collection per scope, for the page count shown in the status.
+      this.collectedPageCounts = new Map(); // Page count per scope for status display.
+      this.invalidations = new Map();
       this.records = new Map();
       this.sessions = new Map();
       this.indexed = null;
@@ -2702,7 +2836,9 @@ SOFTWARE.
     startCatalogSession(transport, firstPage, { preserveSnapshot = false, restart = false, provisional = false } = {}) {
       if (!cacheAllowed()) return null;
       let scope = transport.scope;
+      let invalidation = this.invalidations.get(scope) || 0;
       const [, accountKey] = JSON.parse(scope);
+      const account = accountKey === 'server-verified' ? null : accountKey;
       const existing = this.sessions.get(scope);
       if (!restart && !firstPage && sessionRunning(existing)) return existing;
       existing?.controller.abort();
@@ -2724,34 +2860,47 @@ SOFTWARE.
           if (!nextScope || nextScope === scope) return;
           const oldScope = scope;
           scope = nextScope;
+          invalidation = this.invalidations.get(nextScope) || 0;
+          recordVerifiedOwner(transport.identity ?? userId, account, nextOwner);
           if (transport === activeTransport || transport.scope === oldScope) transport.scope = nextScope;
           this.sessions.delete(oldScope);
-          this.collectedSessions.delete(oldScope);
+          this.collectedPageCounts.delete(oldScope);
           this.records.delete(oldScope);
           safely(storage.delete('catalogs', oldScope));
           if (activeScope === oldScope) {
             const promotingTransport = activeTransport;
+            const previousVerifiedAt = verifiedAt;
             setScope(nextScope);
             activeTransport = promotingTransport;
+            verifiedAt = previousVerifiedAt || Date.now();
           }
           this.sessions.set(nextScope, session);
-          this.collectedSessions.set(nextScope, session);
+          this.collectedPageCounts.set(nextScope, session.pages.size);
         },
         request: (cursor, signal) => transport.api.list(cursor, signal),
         timeout: CONFIG.requestTimeoutSeconds * 1000,
-        onPage: items => preserveSnapshot ? this.cacheReferences(scope, items, retrySet) : this.registerReferences(scope, items, false, retrySet),
+        onPage: items => {
+          this.collectedPageCounts.set(scope, session.pages.size);
+          return preserveSnapshot ? this.cacheReferences(scope, items, retrySet) : this.registerReferences(scope, items, false, retrySet);
+        },
         onComplete: async pages => {
           session.controller.signal.throwIfAborted();
-          if (activeScope !== scope) return;
-          const record = { key: scope, savedAt: Date.now(), pages,
-            identity: transport.identity ?? this.records.get(scope)?.identity ?? null };
+          if (activeScope !== scope || (this.invalidations.get(scope) || 0) !== invalidation) return;
+          const identity = transport.identity ?? this.records.get(scope)?.identity ?? null;
+          const items = pages.flatMap(page => page.items);
+          const owner = verifiedOwner(items);
+          if (owner && identity) recordVerifiedOwner(identity, account, owner);
+          const record = { key: scope, savedAt: Date.now(), pages, identity, provisional: Boolean(session.provisional) };
           this.records.set(scope, record);
+          this.collectedPageCounts.set(scope, pages.length);
           // Metadata is complete when the final page arrives, independently of disk persistence.
           this.indexed = record;
-          this.registerReferences(scope, pages.flatMap(page => page.items), true, retrySet);
+          this.registerReferences(scope, items, true, retrySet);
           if (preserveSnapshot || restart) this.publish(record, scope);
           safely(storage.request('catalogs', 'readwrite', table => {
-            if (!session.controller.signal.aborted && activeScope === scope) return table.put(record);
+            if (!session.controller.signal.aborted && activeScope === scope && (this.invalidations.get(scope) || 0) === invalidation) {
+              return table.put(record);
+            }
           }));
         },
       });
@@ -2759,7 +2908,7 @@ SOFTWARE.
       // Native menu requests waiting on the cancelled session follow this replacement.
       if (restart && existing) existing.replacement = session;
       this.sessions.set(scope, session);
-      this.collectedSessions.set(scope, session);
+      this.collectedPageCounts.set(scope, firstPage ? 1 : 0);
       updateProgress();
       if (firstPage) safely(session.prime(null, firstPage));
       safely(session.start().catch(() => {
@@ -2779,24 +2928,37 @@ SOFTWARE.
     }
 
     async cachedForAccount(account, identity) {
+      if (!identity) return null;
+      const expectedAccount = account || 'server-verified';
       if (activeScope && activeAccount === account) {
         const known = await this.loadCatalog(activeScope, false);
-        if (known) return known;
+        if (known && validCatalogRecord(known, { expectedIdentity: identity })) {
+          try { if (JSON.parse(known.key)[1] === expectedAccount) return known; } catch {}
+        }
       }
-      if (!identity) return null;
-      const matches = record => {
-        try {
-          const [owner, storedAccount] = JSON.parse(record.key);
-          const items = record.pages.flatMap(page => page.items);
-          return storedAccount === (account || 'server-verified') && record.identity === identity &&
-            fresh(record, CONFIG.catalogHours * HOUR) && (!items.length || verifiedOwner(items) === owner) &&
-            items.every(item => cleanReference(item));
-        } catch { return false; }
+      const candidates = new Map();
+      const addCandidate = record => {
+        if (!validCatalogRecord(record, { expectedIdentity: identity })) return;
+        try { if (JSON.parse(record.key)[1] !== expectedAccount) return; } catch { return; }
+        const previous = candidates.get(record.key);
+        if (!previous || (record.savedAt || 0) >= (previous.savedAt || 0)) candidates.set(record.key, record);
       };
-      let record = [...this.records.values()].find(matches);
-      if (!record) record = (await storage.request('catalogs', 'readonly', table => table.getAll()).catch(() => []) || []).find(matches);
-      if (record) this.records.set(record.key, record);
-      return record || null;
+      for (const rec of this.records.values()) addCandidate(rec);
+      const stored = await storage.request('catalogs', 'readonly', table => table.getAll()).catch(() => []) || [];
+      for (const rec of stored) addCandidate(rec);
+      const sorted = [...candidates.values()].sort((a, b) => {
+        const aReady = a.pages.some(p => p.items.length > 0) && !a.provisional ? 1 : 0;
+        const bReady = b.pages.some(p => p.items.length > 0) && !b.provisional ? 1 : 0;
+        if (aReady !== bReady) return bReady - aReady;
+        return (b.savedAt || 0) - (a.savedAt || 0);
+      });
+      const record = sorted[0] || null;
+      if (record) {
+        this.records.set(record.key, record);
+        const owner = verifiedOwner(record.pages.flatMap(page => page.items));
+        if (owner) recordVerifiedOwner(identity, account ?? null, owner);
+      }
+      return record;
     }
 
     refreshOnOpen() {
@@ -2816,11 +2978,14 @@ SOFTWARE.
       if (activeScope !== scope || this.records.get(scope) !== record) return;
       for (const state of mountedMenus.values()) {
         const node = state.menu.querySelector('[role="menuitem"]') || state.menu;
-        const bridge = nativeCatalog(node, activeAccount);
+        const bridge = nativeCatalog(node, activeAccount, userId);
         if (!bridge || this.published.get(bridge.query) === record || this.publishing.get(bridge.query) === record) continue;
         const apply = () => {
+          const accountMismatch = activeAccount === null
+            ? Boolean(bridge.query.queryKey[1] && (!userId || bridge.query.queryKey[1] !== userId))
+            : bridge.query.queryKey[1] !== activeAccount;
           if (!state.menu.isConnected || activeScope !== scope || this.records.get(scope) !== record ||
-              (activeAccount !== null && bridge.query.queryKey[1] !== activeAccount) || bridge.query.queryKey[2] !== bridge.cacheKey) return;
+              accountMismatch || bridge.query.queryKey[2] !== bridge.cacheKey) return;
           this.published.set(bridge.query, record);
           try { bridge.scope.queryClient.setQueryData(bridge.query.queryKey, record.pages.flatMap(page => page.items)); }
           catch { /* A changed app bridge can still consume the fresh snapshot on the next open. */ }
@@ -2842,10 +3007,25 @@ SOFTWARE.
         record = await storage.get('catalogs', scope).catch(() => null);
         if (record) this.records.set(scope, record);
       }
-      if (!fresh(record, CONFIG.catalogHours * HOUR)) return null;
+      if (!validCatalogRecord(record, { expectedScope: scope, expectedIdentity: userId || null })) {
+        if (record) {
+          this.records.delete(scope);
+          safely(storage.delete('catalogs', scope));
+        }
+        return null;
+      }
+      const items = record.pages.flatMap(page => page.items);
+      const owner = verifiedOwner(items);
+      if (owner && record.identity) {
+        try {
+          const [, storedAccount] = JSON.parse(record.key);
+          recordVerifiedOwner(record.identity, storedAccount === 'server-verified' ? null : storedAccount, owner);
+        } catch {}
+      }
       if (activate && activeScope === scope && this.indexed !== record) {
         this.indexed = record;
-        this.registerReferences(scope, record.pages.flatMap(page => page.items), true);
+        this.collectedPageCounts.set(scope, record.pages.length);
+        this.registerReferences(scope, items, true);
       }
       return record;
     }
@@ -2920,13 +3100,23 @@ SOFTWARE.
     }
 
     async pruneThumbnails() {
-      const protectedKeys = new Set([...inventory.items.values()].filter(item => item.file).map(item => JSON.stringify([activeScope, item.file])));
-      const removed = await this.storage.prune(protectedKeys);
+      const allowEviction = Boolean(activeScope && inventory.known);
+      const protectedKeys = allowEviction
+        ? new Set([...inventory.items.values()].filter(item => item.file).map(item => JSON.stringify([activeScope, item.file])))
+        : new Set();
+      const removed = await this.storage.prune(protectedKeys, CONFIG.maxThumbnails, { allowEviction });
       for (const key of removed || []) {
         this.memory.delete(key);
         thumbnailCompleted.delete(key);
-        const [scope, file] = JSON.parse(key);
-        if (scope === activeScope) {
+        storedThumbnails.records.delete(key);
+        storedThumbnails.knownKeys.delete(key);
+        let scope = null, file = null;
+        try {
+          const parsed = JSON.parse(key);
+          if (Array.isArray(parsed)) [scope, file] = parsed;
+        } catch { continue; }
+        if (file) releaseReadOnlyPending(file);
+        if (scope && scope === activeScope && file) {
           inventory.mark(file, 'pending');
           const source = referenceSources.get(file);
           if (source) queueThumbnail(scope, file, signal => downloadReference(source.reference, source.transport, signal));
@@ -2971,7 +3161,7 @@ SOFTWARE.
       signal?.throwIfAborted();
       if (activeScope !== scope) return;
       const key = JSON.stringify([scope, file]);
-      const record = { key, savedAt: Date.now(), accessedAt: Date.now(), dataUrl };
+      const record = { key, identity: activeTransport?.identity ?? userId ?? null, savedAt: Date.now(), accessedAt: Date.now(), dataUrl };
       if (!validThumbnail(record)) return;
       try { await this.storage.put('thumbnails', record); }
       catch (error) { error.cacheStorageFailure = true; throw error; }
@@ -3002,6 +3192,7 @@ SOFTWARE.
       this.completed = new Set();
       this.failed = new Set();
       this.storageFailed = new Set(); // Keys failed only because cache storage could not be written.
+      this.lastWriteErrorDb = null;
       this.visibleFiles = new Set();
       this.scheduled = false;
     }
@@ -3124,6 +3315,9 @@ SOFTWARE.
         inventory.mark(file, 'failed');
         if (error.cacheStorageFailure) {
           this.storageFailed.add(key);
+          this.lastWriteErrorDb = (!error.cacheConnectionFailure && !error.cachePaused)
+            ? (error.cacheStorageDb || null)
+            : null;
           // Only a pause caused solely by a lost connection is lifted automatically after reconnecting.
           if (!error.cachePaused) {
             storageWriteConnectionOnly = (!storageWriteFailed || storageWriteConnectionOnly) && Boolean(error.cacheConnectionFailure);
@@ -3141,6 +3335,7 @@ SOFTWARE.
     resumeAfterReconnect() {
       if (!storageWriteFailed || !storageWriteConnectionOnly) return false;
       storageWriteFailed = false; storageWriteConnectionOnly = false;
+      this.lastWriteErrorDb = null;
       const scope = activeScope, keys = [...this.storageFailed];
       this.storageFailed.clear();
       for (const key of keys) {
@@ -3242,7 +3437,7 @@ SOFTWARE.
       if (!this.passThrough.has(row) && event.type !== 'pointerdown' && (event.type !== 'click' || event.button === undefined || event.button === 0)) {
         const state = [...mountedMenus.values()].find(state => state.menu.isConnected && state.menu.contains(row));
         if (state && this.selection) { event.preventDefault(); event.stopImmediatePropagation(); return; }
-        const bridge = state && activeScope && activeTransport?.scope === activeScope ? nativeSelection(row, activeAccount) : null;
+        const bridge = state && activeScope && activeTransport?.scope === activeScope ? nativeSelection(row, activeAccount, userId) : null;
         if (bridge && verifiedOwner([bridge.reference]) === scopeOwner(activeScope)) {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -3309,7 +3504,7 @@ SOFTWARE.
           try { row.click(); } finally { this.passThrough.delete(row); }
           return;
         }
-        const bridge = nativeSelection(row, activeAccount);
+        const bridge = nativeSelection(row, activeAccount, userId);
         if (!current() || !bridge || bridge.cacheKey !== initial.cacheKey || bridge.reference.id !== initial.reference.id ||
             bridge.reference.asset_pointer !== initial.reference.asset_pointer) return;
         // Preserve native account/route/source-image checks inside onRecreate.
@@ -3410,20 +3605,26 @@ SOFTWARE.
         return readOnlyCatalog;
       }
       const node = state?.menu?.querySelector?.('[role="menuitem"]') || state?.menu;
-      const bridge = node ? nativeCatalog(node, account) : null;
+      const bridge = node ? nativeCatalog(node, account, userId) : null;
       if (!bridge) return null;
       const items = Array.isArray(bridge.query.state.data) ? bridge.query.state.data :
         Array.isArray(bridge.query.options.placeholderData) ? bridge.query.options.placeholderData : null;
       if (!items) return null;
       // Rows, hover and the status line ask for this on every paint; rebuild only when the app's list or auth state changes.
-      const authKey = JSON.stringify([userId, activeScope, Boolean(requestContext), account]);
+      const owner = verifiedOwner(items);
+      const verified = Boolean(owner && isVerifiedOwner(owner, userId, account));
+      const authKey = JSON.stringify([userId, activeScope, Boolean(requestContext), account, verified]);
       const cached = this.nativeSnapshots.get(items);
       if (cached && cached.length === items.length && cached.authKey === authKey) return cached.snapshot;
       const clean = items.map(cleanReference).filter(Boolean);
-      const owner = verifiedOwner(clean);
+      const cleanOwner = verifiedOwner(clean);
+      if (cleanOwner && userId && requestContext && !isVerifiedOwner(cleanOwner, userId, account)) {
+        safely(hydrateVerifiedOwners(userId, account).then(() => this.schedule()));
+      }
       const snapshot = createCatalogSnapshot({
-        scope: scopeForOwner(owner),
+        scope: scopeForOwner(cleanOwner),
         account,
+        identity: userId,
         record: { pages: [{ items: clean }] },
         items: clean,
       });
@@ -3432,17 +3633,19 @@ SOFTWARE.
     }
 
     readOnlyScopeFor(reference, state = null) {
+      if (!userId) return null;
       const owner = verifiedOwner([reference]) || referenceOwner(reference?.id);
       if (!owner) return null;
       const scoped = scopeForOwner(owner);
       if (scoped) return scoped;
       const snapshot = this.readOnlySnapshot(state);
-      if (scopeOwner(snapshot?.scope) === owner) return snapshot.scope;
+      if (snapshot?.identity === userId && scopeOwner(snapshot.scope) === owner) return snapshot.scope;
       const account = requestContext ? (requestContext.account || 'server-verified') : null;
       for (const [scope, record] of catalogs) {
         try {
           const [recordOwner, recordAccount] = JSON.parse(scope);
-          if (recordOwner === owner && (!userId || record.identity === userId) &&
+          if (recordOwner === owner && record.identity === userId &&
+              validCatalogRecord(record, { expectedScope: scope, expectedIdentity: userId }) &&
               (!account || recordAccount === account)) return scope;
         } catch {}
       }
@@ -3470,21 +3673,23 @@ SOFTWARE.
     rowReference(row, state = null) {
       const caching = this.isActiveScope();
       const id = rowFiberInfo(row).referenceId;
-      if (caching) {
-        if (id && referencesById.has(id)) return referencesById.get(id);
-        for (const label of this.rowLabels(row)) {
-          const refs = referencesByName.get(label);
-          if (refs?.length === 1) return refs[0];
+      if (id) {
+        if (caching) {
+          if (referencesById.has(id)) return referencesById.get(id);
+        } else {
+          const snapshot = this.readOnlySnapshot(state);
+          if (snapshot?.byId.has(id)) return snapshot.byId.get(id);
         }
       } else {
-        const snapshot = this.readOnlySnapshot(state);
-        if (id && snapshot?.byId.has(id)) return snapshot.byId.get(id);
-        for (const label of this.rowLabels(row)) {
-          const refs = snapshot?.byName.get(label);
-          if (refs?.length === 1) return refs[0];
+        const table = caching ? referencesByName : this.readOnlySnapshot(state)?.byName;
+        if (table) {
+          for (const label of this.rowLabels(row)) {
+            const refs = table.get(label);
+            if (refs?.length === 1) return refs[0];
+          }
         }
       }
-      return nativeSelection(row, caching ? activeAccount : (requestContext?.account ?? null))?.reference || null;
+      return nativeSelection(row, caching ? activeAccount : (requestContext?.account ?? null), userId)?.reference || null;
     }
 
     findRow(file) {
@@ -3546,6 +3751,7 @@ SOFTWARE.
         if (readOnly) {
           try {
             const [, file] = JSON.parse(record.key);
+            storedThumbnails.misses.add(record.key);
             storedThumbnails.records.delete(record.key);
             storedThumbnails.knownKeys.delete(record.key);
             releaseReadOnlyPending(file);
@@ -3614,7 +3820,7 @@ SOFTWARE.
         return;
       }
       const progress = inventory.summary();
-      const pages = collectedSessions.get(activeScope)?.pages.size || 0;
+      const pages = collectedPageCounts.get(activeScope) || 0;
       const refresh = backgroundCatalogs.get(activeScope);
       const status = referenceStatus({ progress, matched: state.matched, query: state.input?.value, pages,
         refreshing: Boolean(refresh?.servingSnapshot && sessionRunning(refresh)),
@@ -3893,26 +4099,29 @@ SOFTWARE.
             const bucket = state.rowsByFile.get(key) || new Set(); bucket.add(row); state.rowsByFile.set(key, bucket);
           }
         }
+        const key = JSON.stringify([scope, file]);
         if (verifiedOwner([ref]) === scopeOwner(scope)) {
           const transport = activeTransport;
           referenceSources.set(file, { reference: ref, transport });
-          if (!thumbnailMemory.has(JSON.stringify([scope, file]))) queueThumbnail(scope, file,
+          if (!thumbnailMemory.has(key) && !thumbnailFailed.has(key) && !storageWriteFailed) queueThumbnail(scope, file,
             signal => downloadReference(ref, transport, signal));
         }
-        safely(cachedThumbnail(JSON.stringify([scope, file])).then(record => {
+        safely(cachedThumbnail(key).then(record => {
           if (record && activeScope === scope && row.isConnected) this.paint(row, record);
-          if (!record && activeScope === scope && row.isConnected) this.seedExistingThumbnail(row, ref);
+          if (!record && activeScope === scope && row.isConnected && !thumbnailFailed.has(key) && !storageWriteFailed) {
+            this.seedExistingThumbnail(row, ref);
+          }
         }));
       }
     }
 
     seedExistingThumbnail(row, ref) {
-      if (!cacheAllowed()) return;
+      if (!cacheAllowed() || storageWriteFailed) return;
       if (!activeScope || !ref) return;
       const file = referenceFile(ref);
       if (!file) return;
       const key = JSON.stringify([activeScope, file]);
-      if (thumbnailCompleted.has(key) || thumbnailMemory.has(key)) return;
+      if (thumbnailCompleted.has(key) || thumbnailMemory.has(key) || thumbnailFailed.has(key)) return;
       const image = row.querySelector('img:not([data-ref-fast-thumbnail])');
       const source = image?.getAttribute('src');
       if (image?.complete && image.naturalWidth && /^(blob:|data:)/.test(source || '')) {
@@ -3956,7 +4165,7 @@ SOFTWARE.
       for (const menu of document.querySelectorAll('[role="menu"]')) {
         let state = this.mounted.get(menu);
         const items = [...menu.querySelectorAll('[role="menuitem"]')];
-        const controlled = lastButton && lastButton.getAttribute('aria-controls') === menu.id;
+        const controlled = Boolean(menu.id && lastButton && lastButton.getAttribute('aria-controls') === menu.id);
         // Only rows rendered for a reference (React key AccountUserId_…~refimage_…) identify the menu;
         // an ancestor reference provider alone also covers unrelated menus in the same image block.
         const fiberMatched = !state && !controlled && items.some(row => Boolean(rowFiberInfo(row).referenceId));
@@ -4045,9 +4254,9 @@ SOFTWARE.
         [data-ref-fast-icon] { position:relative; }
         [data-ref-fast-icon] > :not([data-ref-fast-thumbnail]) { visibility:hidden; }
         .ref-fast-thumbnail { position:absolute; inset-inline-start:0; top:50%; transform:translateY(-50%);
-          width:24px; height:24px; border-radius:50%; object-fit:cover; pointer-events:none;
+          width:24px; height:24px; border-radius:50%; object-fit:cover; pointer-events:none; max-width:none; max-height:none;
           background:var(--main-surface-primary,#fff); z-index:1; }
-        [data-ref-fast-mention-icon] { position:absolute; z-index:1; object-fit:cover; pointer-events:none; margin:0; padding:0; border:0; }
+        [data-ref-fast-mention-icon] { position:absolute; z-index:1; object-fit:cover; pointer-events:none; margin:0; padding:0; border:0; max-width:none; max-height:none; }
         .ref-fast-preview { position:fixed; z-index:2147483647; pointer-events:none; box-sizing:border-box;
           width:min(280px,calc(100vw - 16px)); max-width:calc(100vw - 16px); max-height:calc(100vh - 16px); overflow:hidden;
           padding:10px; border:1px solid #8886; border-radius:12px; box-shadow:0 8px 32px #0004;
@@ -4092,7 +4301,7 @@ SOFTWARE.
         if (changed) { this.prepareReferenceButtons(); this.schedule(); }
       });
       this.observer.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true,
-        attributeFilter: ['aria-label', 'aria-expanded', 'aria-controls', 'data-state', 'aria-selected', 'aria-current'] });
+        attributeFilter: ['aria-label', 'aria-expanded', 'aria-controls', 'data-state', 'aria-selected', 'aria-current', 'data-prompt-link-href'] });
       document.addEventListener('load', event => {
         const image = event.target;
         if (!(image instanceof HTMLImageElement) || image.hasAttribute('data-ref-fast-thumbnail')) return;
@@ -4105,16 +4314,57 @@ SOFTWARE.
       }, true);
       window.addEventListener('resize', () => { hoverPreview.close(); for (const state of this.mounted.values()) this.scheduleMenuPaint(state); });
       window.addEventListener('pagehide', () => { hoverPreview.close(); hoverPreview.cache.clear(); void accessWrites.flush(); });
+      safely(storage.pruneCatalogs());
       safely(pruneThumbnails());
       safely(hoverPreview.cache.prune());
       this.schedule();
     }
   }
 
+  const verifiedOwners = new Map();
+  const ownerHydrations = new Map();
+  function ownerScopeBucketKey(identity, account = null) {
+    return JSON.stringify([identity, account ?? null]);
+  }
+  function recordVerifiedOwner(identity, account, owner) {
+    if (!identity || !owner) return;
+    const key = ownerScopeBucketKey(identity, account);
+    let set = verifiedOwners.get(key);
+    if (!set) { set = new Set(); verifiedOwners.set(key, set); }
+    set.add(owner);
+  }
+  function hydrateVerifiedOwners(identity, account = null) {
+    if (!identity) return Promise.resolve();
+    const bucketKey = ownerScopeBucketKey(identity, account);
+    const existing = ownerHydrations.get(bucketKey);
+    if (existing) return existing;
+    const expectedAccount = account || 'server-verified';
+    const pending = storage.request('catalogs', 'readonly', table => table.getAll()).then(records => {
+      if (userId !== identity) return;
+      for (const record of records || []) {
+        if (!validCatalogRecord(record, { expectedIdentity: identity })) continue;
+        try {
+          const [owner, recordAccount] = JSON.parse(record.key);
+          if (owner && recordAccount === expectedAccount) recordVerifiedOwner(identity, account, owner);
+        } catch {}
+      }
+    }).catch(() => {}).finally(() => {
+      if (ownerHydrations.get(bucketKey) === pending) ownerHydrations.delete(bucketKey);
+    });
+    ownerHydrations.set(bucketKey, pending);
+    return pending;
+  }
+  function isVerifiedOwner(owner, identity = userId, account = requestContext?.account ?? null) {
+    if (!owner || !identity) return false;
+    if (verifiedOwners.get(ownerScopeBucketKey(identity, account))?.has(owner)) return true;
+    return Boolean(activeScope && scopeOwner(activeScope) === owner && (activeAccount ?? null) === (account ?? null) && userId === identity);
+  }
   function scopeForOwner(owner) {
-    if (!owner) return null;
+    if (!owner || !userId) return null;
     if (scopeOwner(activeScope) === owner) return activeScope;
-    return requestContext ? scopeKey(owner, requestContext.account || 'server-verified') : null;
+    const account = requestContext?.account ?? null;
+    if (!requestContext || !isVerifiedOwner(owner, userId, account)) return null;
+    return scopeKey(owner, account || 'server-verified');
   }
 
   class StoredThumbnails {
@@ -4155,22 +4405,33 @@ SOFTWARE.
       return pending;
     }
     async hasScopeKey(key) {
-      if (this.peek(key) || this.knownKeys.has(key)) return true;
       if (this.misses.has(key)) return false;
+      if (this.peek(key) || this.knownKeys.has(key)) return true;
       const scope = scopeOwner(key);
       if (!scope) return false;
       await this.indexScope(scope).catch(() => null);
-      return this.knownKeys.has(key) || Boolean(this.peek(key));
+      return !this.misses.has(key) && (this.knownKeys.has(key) || Boolean(this.peek(key)));
     }
     load(key) {
+      const expectedUser = userId;
+      if (!expectedUser) return Promise.resolve(null);
       const cached = this.peek(key);
-      if (cached) { this.knownKeys.add(key); return Promise.resolve(cached); }
+      if (cached && (!cached.identity || cached.identity === expectedUser)) {
+        this.knownKeys.add(key);
+        return Promise.resolve(cached);
+      }
       if (this.misses.has(key)) return Promise.resolve(null);
       const pending = this.lookups.get(key);
       if (pending) return pending;
       const lookup = storage.get('thumbnails', key).catch(() => null).then(record => {
         this.lookups.delete(key);
-        if (record?.key !== key || !usableThumbnail(record)) { this.misses.add(key); return null; }
+        if (!record || record.key !== key || userId !== expectedUser ||
+            (record.identity && record.identity !== expectedUser) || !usableThumbnail(record)) {
+          this.records.delete(key);
+          this.knownKeys.delete(key);
+          this.misses.add(key);
+          return null;
+        }
         this.knownKeys.add(key);
         this.records.set(key, record);
         while (this.records.size > this.maxEntries) this.records.delete(this.records.keys().next().value);
@@ -4266,8 +4527,14 @@ SOFTWARE.
       const closeMention = () => { if (hoverPreview.target?.context.mention) hoverPreview.close(); };
       const owner = referenceOwner(id), pointers = owner ? mentionImagePointers(found.row) : null;
       if (!pointers || !userId || !requestContext) { this.storedLookup = null; closeMention(); return; }
-      const account = requestContext.account ?? null;
-      const scope = scopeKey(owner, account || 'server-verified');
+      const account = requestContext.account ?? null, identity = userId;
+      const scope = this.ownerScope(owner);
+      if (!scope) {
+        this.storedLookup = null;
+        closeMention();
+        safely(hydrateVerifiedOwners(identity, account).then(() => schedule()));
+        return;
+      }
       const reference = { id, entity_name: found.row.textContent.trim(), ...pointers };
       const key = previewKey(scope, reference);
       if (target?.key === key && target.context.row === found.row) return;
@@ -4275,9 +4542,10 @@ SOFTWARE.
       this.storedOpener.open({
         key, row: found.row,
         closeBefore: closeMention,
-        canOpen: () => found.row.isConnected && mentionHighlighted(found.row) && (requestContext?.account ?? null) === account,
+        canOpen: () => found.row.isConnected && mentionHighlighted(found.row) &&
+          userId === identity && (requestContext?.account ?? null) === account,
         show: url => hoverPreview.open(key, reference, {
-          row: found.row, container: mentionContainer(found), scope, account, stored: url,
+          row: found.row, container: mentionContainer(found), scope, account, identity, stored: url,
           cursor: null, mention: true, nativeImage: false,
         }),
       });
@@ -4297,18 +4565,28 @@ SOFTWARE.
     // this script's stored 48px thumbnail (memory or disk, read-only). The app's own icons stay underneath.
     paintIcons() {
       for (const host of document.querySelectorAll(`${MENTION_SECTIONS} [data-list-navigation-item], ${REFERENCE_PILL}`)) {
-        if (this.skipped.has(host) || this.covers.get(host)?.img.isConnected) continue;
+        if (this.skipped.has(host)) continue;
         const box = mentionIconBox(host);
         if (!box) continue; // An off-screen placeholder row has no icon yet.
         const reference = this.reference(host);
         const file = reference ? referenceFile(reference.pointers) : null;
+        const existing = this.covers.get(host);
         if (!file) {
+          if (existing) { existing.img.remove(); this.covers.delete(host); }
           if (host.matches(REFERENCE_PILL) || !mentionReferenceId(host)) this.skipped.add(host);
           continue;
         }
         const scope = this.ownerScope(reference.owner);
-        if (!scope) continue;
+        if (!scope) {
+          if (existing) { existing.img.remove(); this.covers.delete(host); }
+          if (userId && requestContext) {
+            safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(() => schedule()));
+          }
+          continue;
+        }
         const key = JSON.stringify([scope, file]);
+        if (existing?.key === key && existing.img.isConnected) continue;
+        if (existing) { existing.img.remove(); this.covers.delete(host); }
         const url = this.thumbnail(key);
         if (url) this.cover(host, box, key, url);
       }
@@ -4345,8 +4623,14 @@ SOFTWARE.
       img.onerror = () => {
         img.remove();
         if (this.covers.get(host)?.img === img) this.covers.delete(host);
+        storedThumbnails.misses.add(key);
         storedThumbnails.records.delete(key);
         storedThumbnails.knownKeys.delete(key);
+        if (activeScope && scopeOwner(key) === activeScope) {
+          thumbnailMemory.delete(key);
+          thumbnailCompleted.delete(key);
+          safely(storage.delete('thumbnails', key));
+        }
       };
       // Mark before inserting so the observer ignores this host's own icon churn and our insertion.
       const cover = { img, key, shaped: false };
@@ -4405,7 +4689,7 @@ SOFTWARE.
   } = bindMethods(menuController);
   const originalFetch = window.fetch.bind(window);
   const downloads = thumbnailLoader.downloads;
-  const collectedSessions = catalogController.collectedSessions;
+  const collectedPageCounts = catalogController.collectedPageCounts;
   const catalogs = catalogController.records;
   const referenceIndex = catalogController.index;
   const referencesByName = referenceIndex.byName;
@@ -4469,7 +4753,7 @@ SOFTWARE.
     for (const job of [...readOnlyPending]) job.cancel();
   }
   const hoverPreview = new HoverPreview({
-    cache: new PersistentPreviewCache(storage, { scope: () => activeScope }),
+    cache: new PersistentPreviewCache(storage, { scope: () => activeScope, identity: () => userId }),
     load: loadHoverPreview, resolve: menuController.resolveHoverPreview.bind(menuController), show: showHoverPreview,
     hide: () => {
       if (menuController.previewPanel) {
@@ -4480,18 +4764,21 @@ SOFTWARE.
         image.removeAttribute('src');
       }
     },
-    current: context => (context.stored ? (requestContext ? (requestContext.account ?? null) === context.account :
-      Boolean(userId && context.identity === userId)) :
-      activeScope === context.scope && activeTransport?.scope === context.scope) &&
+    current: context => (context.stored
+      ? (Boolean(userId && context.identity === userId) && (!requestContext || (requestContext.account ?? null) === context.account))
+      : activeScope === context.scope && activeTransport?.scope === context.scope) &&
       context.container.isConnected && visible(context.row, context.container) && (!context.mention || mentionHighlighted(context.row)),
   });
   // Read-only lookup of a stored large preview; shown through the same bounded in-memory object URL cache.
   async function storedPreviewUrl(key) {
+    const expectedUser = userId;
+    if (!expectedUser) return null;
     const memory = hoverPreview.cache.memory;
     const cached = memory.get(key);
     if (cached) return cached;
     const record = await storage.get('previews', key).catch(() => null);
-    if (record?.key !== key || !validPreview(record, hoverPreview.cache.disk)) return null;
+    if (record?.key !== key || userId !== expectedUser || (record.identity && record.identity !== expectedUser) ||
+        !validPreview(record, hoverPreview.cache.disk)) return null;
     return memory.put(key, record.blob, record.savedAt);
   }
   const previewLoader = new PreviewLoader({ cache: hoverPreview.cache, queue: downloads,
@@ -4499,6 +4786,9 @@ SOFTWARE.
 
   let requestContext = null;
   let identitySequence = 0;
+  let identityAuth = null;
+  let identityPromise = null;
+  let pendingBootstrap = null;
   // Credentials are applied in the order requests were sent, not the order responses arrive,
   // so a slow request carrying an older token cannot replace a newer one.
   let credentialRequests = 0, appliedCredentials = 0;
@@ -4523,11 +4813,23 @@ SOFTWARE.
     changed: updateProgress,
   });
   storage.onReconnect = () => {
+    if (storageWriteFailed && !storageWriteConnectionOnly &&
+        thumbnailLoader.lastWriteErrorDb && storage.closedDbs.has(thumbnailLoader.lastWriteErrorDb)) {
+      storageWriteConnectionOnly = true;
+    }
+    if (previewLoader.paused && !previewLoader.paused.cacheConnectionFailure &&
+        previewLoader.paused.cacheStorageDb && storage.closedDbs.has(previewLoader.paused.cacheStorageDb)) {
+      previewLoader.paused.cacheConnectionFailure = true;
+    }
     storedThumbnails.indexedScopes.clear();
     storedThumbnails.knownKeys.clear();
+    storedThumbnails.misses.clear();
+    menuController.readOnlyPreviewMisses.clear();
+    composerMentions.storedMisses.clear();
     thumbnailCache.reloadAfterReconnect();
     thumbnailLoader.resumeAfterReconnect();
     previewLoader.resumeAfterReconnect();
+    if (!storageWriteFailed) thumbnailLoader.lastWriteErrorDb = null;
     updateProgress();
   };
   function cacheAllowed() {
@@ -4549,6 +4851,7 @@ SOFTWARE.
     if (activeTransport && (activeAccount ?? null) === (account ?? null)) {
       activeTransport.api.setAuthorization?.(clean.get('Authorization'));
     }
+    if (userId) safely(hydrateVerifiedOwners(userId, account ?? null).then(() => schedule()));
     publishCredentials();
   }
   function publishCredentials() {
@@ -4561,23 +4864,24 @@ SOFTWARE.
   }
 
   function dropCatalogScope(scope, { local = false } = {}) {
+    catalogController.invalidations.set(scope, (catalogController.invalidations.get(scope) || 0) + 1);
     if (readOnlyCatalog?.scope === scope) readOnlyCatalog = null;
-    if (scope === activeScope) verifiedAt = 0;
+    if (scope === activeScope) {
+      verifiedAt = 0;
+      catalogController.indexed = null;
+    }
     storedThumbnails.deleteScope(scope);
     catalogs.delete(scope);
-    collectedSessions.delete(scope);
-    if (local) {
-      if (scope === activeScope) {
-        hoverPreview.close();
-        hoverPreview.cache.clear();
-        inventory.reset();
-        catalogController.indexed = null;
-        catalogError = false;
-        storageWriteFailed = false;
-        storageWriteConnectionOnly = false;
-      }
-      backgroundCatalogs.get(scope)?.controller.abort();
-      backgroundCatalogs.delete(scope);
+    collectedPageCounts.delete(scope);
+    backgroundCatalogs.get(scope)?.controller.abort();
+    backgroundCatalogs.delete(scope);
+    if (local && scope === activeScope) {
+      hoverPreview.close();
+      hoverPreview.cache.clear();
+      inventory.reset();
+      catalogError = false;
+      storageWriteFailed = false;
+      storageWriteConnectionOnly = false;
     }
   }
 
@@ -4609,6 +4913,7 @@ SOFTWARE.
       catalogError = false;
       storageWriteFailed = false; storageWriteConnectionOnly = false;
       nativeBridge.selection?.controller.abort();
+      nativeBridge.selection = null;
       for (const work of backgroundCatalogs.values()) work.controller.abort();
       backgroundCatalogs.clear();
       nativeBridge.bypassUntil = 0;
@@ -4624,6 +4929,7 @@ SOFTWARE.
         for (const image of state.menu.querySelectorAll('[data-ref-fast-thumbnail]')) image.remove();
         for (const slot of state.menu.querySelectorAll('[data-ref-fast-icon]')) delete slot.dataset.refFastIcon;
       }
+      for (const icon of document.querySelectorAll('[data-ref-fast-mention-icon]')) icon.remove();
       activeScope = scope;
       catalogController.indexed = null;
       thumbnailCache.activate(scope);
@@ -4661,38 +4967,69 @@ SOFTWARE.
 
   function clearUserSession(credentialSequence, { clearIdentity = false } = {}) {
     appliedCredentials = Math.max(appliedCredentials, credentialSequence);
+    identityAuth = null;
+    pendingBootstrap = null;
+    verifiedOwners.clear();
+    ownerHydrations.clear();
     if (clearIdentity) userId = null;
     else catalogEpoch += 1;
     readOnlyCatalog = null;
     pendingCatalogRoot = null;
     cancelReadOnlyPending();
     storedThumbnails.clear();
+    for (const icon of document.querySelectorAll('[data-ref-fast-mention-icon]')) icon.remove();
     if (!clearIdentity) setScope(null);
+    nativeBridge.selection?.controller.abort();
+    nativeBridge.selection = null;
     cacheSession.credentials(null);
     requestContext = null;
   }
 
   function handleIdentity(request) {
     const sequence = ++identitySequence;
-    return request.perform().then(response => {
+    const pending = request.perform().then(async response => {
       if (sequence !== identitySequence) return response;
       if (!response.ok) {
         if ([401,403].includes(response.status)) clearUserSession(request.credentialSequence, { clearIdentity: true });
         return response;
       }
-      safely(response.clone().json().then(me => {
-        if (sequence !== identitySequence) return;
-        const next = me.id || me.user?.id || me.user_id;
-        if (typeof next === 'string' && next !== userId) {
-          const changedUser = userId !== null;
-          userId = next;
-          if (changedUser) clearUserSession(request.credentialSequence, { clearIdentity: false });
-        }
-        observeCredentials(request.headers, request.credentialSequence);
-        publishCredentials();
-      }));
+      const me = await response.clone().json().catch(() => null);
+      if (!me || sequence !== identitySequence) return response;
+      const next = me.id || me.user?.id || me.user_id;
+      if (typeof next === 'string' && next !== userId) {
+        const changedUser = userId !== null;
+        userId = next;
+        if (changedUser) clearUserSession(request.credentialSequence, { clearIdentity: false });
+      }
+      identityAuth = request.headers.get('Authorization') || null;
+      observeCredentials(request.headers, request.credentialSequence);
+      publishCredentials();
+      safely(hydrateVerifiedOwners(userId, request.headers.get('ChatGPT-Account-ID') ?? null).then(() => schedule()));
       return response;
     });
+    const tracked = pending.catch(() => {}).finally(() => {
+      if (identityPromise === tracked) identityPromise = null;
+    });
+    identityPromise = tracked;
+    return pending;
+  }
+
+  function syncRequestIdentityTrusted(request) {
+    const reqAuth = request.headers.get('Authorization') || null;
+    if (!reqAuth) return true;
+    const contextAuth = requestContext?.headers.get('Authorization') || null;
+    if (identityAuth && reqAuth !== identityAuth && reqAuth !== contextAuth) return false;
+    return true;
+  }
+
+  async function requestIdentityTrusted(request) {
+    if (identityPromise) {
+      let timer;
+      await Promise.race([identityPromise, new Promise(resolve => { timer = setTimeout(resolve, 2000); })]);
+      clearTimeout(timer);
+      request.signal?.throwIfAborted();
+    }
+    return syncRequestIdentityTrusted(request);
   }
 
   // Reopen in a new tab: serve the disk catalog for this user/account before the server answers.
@@ -4710,6 +5047,7 @@ SOFTWARE.
       scope: cached.key,
       api: syncTransportAuth(referenceTransport(originalFetch, request.input, request.init, location.origin), account),
       identity,
+      provisional: Boolean(snapshot.provisional),
     };
     if (catalogController.indexed !== snapshot) {
       catalogController.indexed = snapshot;
@@ -4727,6 +5065,10 @@ SOFTWARE.
     let releaseCatalog;
     const barrier = new Promise(resolve => { releaseCatalog = resolve; });
     catalogBarrier = barrier;
+    let resolveBootstrap;
+    const bootstrapDone = new Promise(resolve => { resolveBootstrap = resolve; });
+    const entry = { account, identity: userId, promise: bootstrapDone };
+    pendingBootstrap = entry;
     try {
       const api = syncTransportAuth(referenceTransport(originalFetch, request.input, request.init, location.origin), account);
       // This bootstrap belongs to the cache worker, not to the popup's signal.
@@ -4741,6 +5083,14 @@ SOFTWARE.
       if (Array.isArray(firstBody.items) && firstBody.items.length && !owner) return fail();
       const currentScope = scopeKey(owner || userId, account || 'server-verified');
       if (!currentScope) return fail();
+      if (owner) {
+        recordVerifiedOwner(userId, account, owner);
+        const provisionalScope = scopeKey(userId, account || 'server-verified');
+        if (provisionalScope && provisionalScope !== currentScope) {
+          dropCatalogScope(provisionalScope, { local: false });
+          safely(storage.delete('catalogs', provisionalScope));
+        }
+      }
       setScope(currentScope);
       activeAccount = account;
       activeTransport = { scope: currentScope, api: syncTransportAuth(api, account), identity: userId, provisional: !owner };
@@ -4769,6 +5119,8 @@ SOFTWARE.
     } finally {
       if (catalogBarrier === barrier) catalogBarrier = null;
       releaseCatalog();
+      if (pendingBootstrap === entry) pendingBootstrap = null;
+      resolveBootstrap();
     }
   }
 
@@ -4785,7 +5137,7 @@ SOFTWARE.
   // the first page from a fresh stored catalog of the same user/account instead. This is read-only: it does not
   // start caching, register the chat, refresh the catalog or write anything. Without such a catalog it passes through.
   async function serveCatalogReadOnly(request) {
-    if (request.url.searchParams.get('cursor') !== null || !userId) return request.perform();
+    if (request.url.searchParams.get('cursor') !== null || !(await requestIdentityTrusted(request)) || !userId) return request.perform();
     const epoch = catalogEpoch, identity = userId;
     const account = request.headers.get('ChatGPT-Account-ID') ?? null;
     const record = await resolveCatalogRoot(() => catalogController.cachedForAccount(account, identity).catch(() => null));
@@ -4803,8 +5155,22 @@ SOFTWARE.
     return jsonResponse(catalogBody(record));
   }
 
+  async function waitCatalogPageOrPerform(session, cursor, signal, request) {
+    if (!servesPages(session)) return request.perform();
+    try { return jsonResponse(await waitCatalogPage(session, cursor, signal)); }
+    catch (error) {
+      if (signal?.aborted) throw error;
+      return request.perform();
+    }
+  }
+
   async function handleCatalogList(request) {
     const { url, signal } = request;
+    if (identityPromise) {
+      if (!(await requestIdentityTrusted(request))) return request.perform();
+    } else if (!syncRequestIdentityTrusted(request)) {
+      return request.perform();
+    }
     if (!cacheAllowed()) return serveCatalogReadOnly(request);
     signal?.throwIfAborted();
     const cursor = url.searchParams.get('cursor');
@@ -4816,12 +5182,20 @@ SOFTWARE.
     const recent = activeScope && activeAccount === account &&
       fresh({ savedAt: verifiedAt }, CONFIG.catalogVerificationMinutes * 60 * 1000);
     const session = recent && backgroundCatalogs.get(activeScope);
-    if (cursor !== null) return servesPages(session) ? jsonResponse(await waitCatalogPage(session, cursor, signal)) : request.perform();
+    if (cursor !== null) return waitCatalogPageOrPerform(session, cursor, signal, request);
     if (recent) {
       const reuseScope = activeScope;
       const ready = await loadCatalog(reuseScope);
       if (ready && activeScope === reuseScope && activeAccount === account) return serveCatalog(ready, signal);
-      if (servesPages(session)) return jsonResponse(await waitCatalogPage(session, null, signal));
+      if (servesPages(session)) return waitCatalogPageOrPerform(session, null, signal, request);
+    }
+    if (pendingBootstrap && pendingBootstrap.account === account && pendingBootstrap.identity === userId) {
+      await pendingBootstrap.promise.catch(() => null);
+      signal?.throwIfAborted();
+      const coalesced = activeScope && activeAccount === account ? backgroundCatalogs.get(activeScope) : null;
+      const ready = activeScope && activeAccount === account ? await loadCatalog(activeScope).catch(() => null) : null;
+      if (ready && activeScope === coalesced?.scope && activeAccount === account) return serveCatalog(ready, signal);
+      if (servesPages(coalesced)) return waitCatalogPageOrPerform(coalesced, null, signal, request);
     }
     return bootstrapCatalog(request, account);
   }
@@ -4830,8 +5204,9 @@ SOFTWARE.
     if (mountedMenus.size === 0 && document.querySelector('[role="menu"]')) return true;
     for (const state of mountedMenus.values()) {
       if (!state.menu.isConnected) continue;
-      if (state.lastItemCount !== undefined && state.menu.querySelectorAll('[role="menuitem"]').length !== state.lastItemCount) return true;
-      if (file && !state.rowsByFile?.has?.(file) && !state.readOnlyByFile?.has?.(file) &&
+      if (state.lastItemCount !== undefined) {
+        if (state.menu.querySelectorAll('[role="menuitem"]').length !== state.lastItemCount) return true;
+      } else if (file && !state.rowsByFile?.has?.(file) && !state.readOnlyByFile?.has?.(file) &&
           state.menu.querySelectorAll('[role="menuitem"]').length !== state.rows.length) return true;
     }
     return false;
@@ -4839,7 +5214,7 @@ SOFTWARE.
 
   // Image and download-metadata requests for rows in an open reference menu share the cache worker's download
   // or reuse already-stored thumbnails in read-only views.
-  async function handleMenuImage(request, avatar = menuAvatarRequest(request.url, request.method)) {
+  async function handleMenuImage(request, avatar = menuAvatarRequest(request.url, request.method, request.headers)) {
     if (Date.now() < nativeBridge.bypassUntil || !avatar) return null;
     const { file, kind } = avatar;
     const referenceOpen = mountedMenus.size > 0 || lastButton?.getAttribute('aria-expanded') === 'true';
@@ -4852,6 +5227,8 @@ SOFTWARE.
       if (menusNeedSync(file)) updateMenus();
       const hit = menuController.findReadOnlyRow(file);
       if (!hit) return null;
+      const roCanonical = hit.reference ? referenceFile(hit.reference) : null;
+      if (hit.reference && roCanonical && roCanonical !== file) return null;
       const scope = hit.reference ? menuController.readOnlyScopeFor(hit.reference, hit.state) : null;
       if (!scope) return null;
       const key = JSON.stringify([scope, file]);
@@ -4866,7 +5243,11 @@ SOFTWARE.
       clearTimeout(timer);
     }
     if (menusNeedSync(file)) updateMenus();
-    if (activeScope && findRow(file) && !storageWriteFailed) {
+    const hit = findRow(file);
+    if (activeScope && hit && !storageWriteFailed) {
+      const ref = hit.state.references.get(hit.row) || menuController.rowReference(hit.row, hit.state);
+      const canonical = ref ? referenceFile(ref) : null;
+      if (ref && canonical && canonical !== file) return null;
       const perform = detachedDownload(originalFetch, request.input, request.init);
       const source = kind === 'metadata' ? referenceSources.get(file) : null;
       const download = kind === 'metadata'
@@ -4899,8 +5280,7 @@ SOFTWARE.
     if (url.origin !== location.origin) return originalFetch(input, init);
     syncChatRoute();
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    const headers = new Headers(input instanceof Request ? input.headers : undefined);
-    new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+    const headers = effectiveRequestHeaders(input, init);
     const request = { input, init, url, method, headers, signal: init?.signal || (input instanceof Request ? input.signal : undefined),
       credentialSequence: ++credentialRequests, perform: () => originalFetch(input, init) };
 
@@ -4908,7 +5288,7 @@ SOFTWARE.
 
     if (method === 'GET' && url.pathname === '/backend-api/me') return handleIdentity(request);
     if (method === 'GET' && url.pathname === LIST_PATH) return handleCatalogList(request);
-    const avatar = menuAvatarRequest(url, method);
+    const avatar = menuAvatarRequest(url, method, headers);
     if (avatar) {
       const image = await handleMenuImage(request, avatar);
       if (image) return image;
@@ -4971,7 +5351,7 @@ SOFTWARE.
 
   // Small diagnostics for local verification. Reference names, credentials and URLs are not exposed here.
   Object.defineProperty(window, '__referenceMenuFastStatus', {
-    value: () => ({ ...statistics, version: '1.0.1', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
+    value: () => ({ ...statistics, version: '1.0.2', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
       windowBlurReleases: focusGate.windowBlurReleases, hoverPreviewOpen: Boolean(hoverPreview.target), hoverPreviewCached: hoverPreview.cache.entries.size,
       backgroundQueued: downloads.size, activeDownloads: downloads.active,
       activeBackgroundDownloads: downloads.activeBackground,
@@ -4981,7 +5361,7 @@ SOFTWARE.
       cacheStorageLastFailure: storage.lastFailure, cacheStorageReconnects: storage.reconnects,
       previewProgress: previewLoader.inventory.summary(), previewTasks: previewLoader.tasks.size, previewCachePaused: Boolean(previewLoader.paused),
       catalogItems: referencesById.size,
-      collectedPages: collectedSessions.get(activeScope)?.pages.size || 0,
+      collectedPages: collectedPageCounts.get(activeScope) || 0,
       fastSelectionPending: Boolean(nativeBridge.selection), backgroundCatalogRefreshes: [...backgroundCatalogs.values()].filter(sessionRunning).length,
       cacheChat: { available: Boolean(cacheSession.chatId), enabled: cacheSession.enabled, running: cacheSession.running, storageError: cacheSession.storageError },
       identityReady: Boolean(userId), scopeReady: Boolean(activeScope), config: { ...CONFIG } }),

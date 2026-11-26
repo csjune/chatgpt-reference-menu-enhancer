@@ -14,7 +14,7 @@ Macht das Referenzbild-Menü von ChatGPT-Bildern schneller nutzbar: Namenssuche,
 1. Klicken Sie in einem gespeicherten Chat auf das Referenzsymbol eines generierten Bildes oder geben Sie im Nachrichtenfeld @ ein. Beides startet das Speichern der Referenzen für diesen Chat.
 2. Geben Sie einen Teil eines Namens oder Codes in das Suchfeld ein. Überfahren oder fokussieren Sie einen Eintrag, um seine Vorschau zu sehen.
 3. Wählen Sie wie gewohnt eine Referenz unter **Neu erstellen mit**.
-4. Klicken Sie auf ↻, um die neueste Liste zu laden. Ein erneuter Klick während der Aktualisierung fängt von vorn an.
+4. Klicken Sie auf ↻, um die neueste Liste zu laden und fehlgeschlagene Bilder erneut zu versuchen. Ein erneuter Klick während der Aktualisierung fängt von vorn an.
 
 Das Menü schließt sich weiterhin, wenn Sie außerhalb klicken, Escape drücken, erneut auf das Referenzsymbol klicken oder eine Auswahl abschließen. Das Speichern läuft nach dem Schließen des Menüs weiter. Es pausiert, wenn Sie den Chat verlassen, und geht in den letzten **fünf Chats** weiter, in denen Sie das Menü oder die @-Erwähnungsvorschläge geöffnet haben.
 

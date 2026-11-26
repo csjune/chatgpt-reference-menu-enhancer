@@ -14,7 +14,7 @@ Torna o menu de imagens de referência das imagens do ChatGPT mais rápido de us
 1. Em uma conversa salva, clique no ícone de referências de uma imagem gerada ou digite @ na caixa de mensagem. Qualquer uma das duas opções começa a salvar as referências dessa conversa.
 2. Digite parte de um nome ou código no campo de busca. Passe o cursor sobre um item ou coloque o foco nele para ver a prévia.
 3. Como de costume, selecione uma referência em **Recriar com**.
-4. Clique em ↻ para obter a lista mais recente. Clicar novamente enquanto ela está sendo atualizada recomeça do início.
+4. Clique em ↻ para obter a lista mais recente e tentar novamente as imagens com falha. Clicar novamente enquanto ela está sendo atualizada recomeça do início.
 
 O menu continua fechando quando você clica fora dele, pressiona Escape, clica de novo no ícone de referências ou conclui uma seleção. O salvamento continua depois que o menu é fechado. Ele pausa quando você sai da conversa e recomeça nas últimas **cinco conversas** em que você abriu o menu ou as sugestões de @menções.
 

@@ -14,7 +14,7 @@ Hace más rápido de usar el menú de imágenes de referencia de las imágenes d
 1. En un chat guardado, haz clic en el icono de referencias de una imagen generada o escribe @ en el cuadro de mensaje. Cualquiera de las dos opciones empieza a guardar las referencias de ese chat.
 2. Escribe parte de un nombre o código en el campo de búsqueda. Pasa el cursor por un elemento o dale el foco para ver su vista previa.
 3. Como siempre, selecciona una referencia en **Recrear con**.
-4. Haz clic en ↻ para obtener la lista más reciente. Si vuelves a hacer clic mientras se actualiza, empieza de nuevo.
+4. Haz clic en ↻ para obtener la lista más reciente y reintentar las imágenes que hayan fallado. Si vuelves a hacer clic mientras se actualiza, empieza de nuevo.
 
 El menú se sigue cerrando al hacer clic fuera, pulsar Escape, volver a hacer clic en el icono de referencias o terminar una selección. El guardado continúa después de cerrar el menú. Se pausa al salir del chat y se retoma en los últimos **cinco chats** en los que abriste el menú o las sugerencias de @menciones.
 

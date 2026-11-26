@@ -14,7 +14,7 @@ Rend le menu des images de référence des images ChatGPT plus rapide à utilise
 1. Dans une conversation enregistrée, cliquez sur l'icône des références d'une image générée ou tapez @ dans la zone de message. L'une ou l'autre action lance l'enregistrement des références de cette conversation.
 2. Tapez une partie d'un nom ou d'un code dans le champ de recherche. Survolez un élément ou donnez-lui le focus pour afficher son aperçu.
 3. Comme d'habitude, sélectionnez une référence sous **Recréer avec**.
-4. Cliquez sur ↻ pour obtenir la dernière liste. Un nouveau clic pendant la mise à jour la reprend depuis le début.
+4. Cliquez sur ↻ pour obtenir la dernière liste et réessayer les images en échec. Un nouveau clic pendant la mise à jour la reprend depuis le début.
 
 Le menu se ferme toujours lorsque vous cliquez à l'extérieur, appuyez sur Échap, recliquez sur l'icône des références ou terminez une sélection. L'enregistrement continue après la fermeture du menu. Il se met en pause lorsque vous quittez la conversation et reprend dans les **cinq dernières conversations** où vous avez ouvert le menu ou les suggestions de @mentions.
 
