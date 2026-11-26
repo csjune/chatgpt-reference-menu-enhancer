@@ -10,7 +10,7 @@
 // @name:pt-BR         Menu de referências aprimorado para ChatGPT
 // @name:ru            Улучшенное меню референсов ChatGPT
 // @namespace          local.chatgpt.reference-menu
-// @version            1.0.2
+// @version            1.0.3
 // @description        Adds reference-name search, cached thumbnails and larger previews to ChatGPT image reference menus.
 // @description:ko     ChatGPT 이미지 참고 자료 메뉴에 이름 검색·썸네일 캐시·큰 미리보기를 추가합니다.
 // @description:ja     ChatGPT の画像参照メニューに、参照名の検索、サムネイルのキャッシュ、大きなプレビューを追加します。
@@ -770,6 +770,12 @@ SOFTWARE.
       // A rotated token replaces only Authorization; the list request's other headers stay as they were.
       setAuthorization: value => { if (value) headers.set('Authorization', value); },
       verify: (id, signal) => get(new URL(`${LIST_PATH}/${encodeURIComponent(id)}/thumbnail_url`, origin), signal),
+      download: (file, signal) => {
+        const url = new URL(`/backend-api/files/download/${encodeURIComponent(file)}`, origin);
+        url.searchParams.set('download_intent', 'false');
+        url.searchParams.set('inline', 'true');
+        return get(url, signal);
+      },
       content: (value, signal) => {
         const url = new URL(value);
         if (url.origin === origin && url.pathname === '/backend-api/estuary/content') return get(url, signal);
@@ -3204,12 +3210,51 @@ SOFTWARE.
       const response = await boundedImage(s => transport.api.verify(reference.id, s), CONFIG.requestTimeoutSeconds * 1000, signal);
       if (!response.ok) { const error = new Error('Reference thumbnail lookup failed'); error.retryable = response.status >= 500; throw error; }
       const body = await response.json();
-      if (!thumbnailMatchesReference(body.thumbnail_url, reference)) throw new Error('Reference thumbnail binding changed');
+      let imageUrl = body?.thumbnail_url;
+      if (imageUrl == null || imageUrl === '') {
+        const files = [...new Set([fileKey(reference?.thumbnail_asset_pointer), fileKey(reference?.asset_pointer)].filter(Boolean))];
+        if (!files.length || typeof transport.api.download !== 'function') {
+          const error = new Error('Reference thumbnail unavailable');
+          error.retryable = false;
+          throw error;
+        }
+        let lastError = null;
+        imageUrl = null;
+        for (const file of files) {
+          signal?.throwIfAborted();
+          const fallback = await boundedImage(s => transport.api.download(file, s), CONFIG.requestTimeoutSeconds * 1000, signal);
+          if (!fallback.ok) {
+            lastError = new Error('Reference download lookup failed');
+            lastError.retryable = fallback.status >= 500;
+            if (fallback.status >= 500) throw lastError;
+            continue;
+          }
+          const fallbackBody = await fallback.json();
+          const rawUrl = fallbackBody?.download_url;
+          if (typeof rawUrl === 'string' && rawUrl) {
+            imageUrl = rawUrl.startsWith('/') && !rawUrl.startsWith('//')
+              ? new URL(rawUrl, location.origin).href
+              : rawUrl;
+            break;
+          }
+        }
+        if (!imageUrl) {
+          if (lastError) throw lastError;
+          const error = new Error('Reference thumbnail unavailable');
+          error.retryable = false;
+          throw error;
+        }
+      }
+      if (!thumbnailMatchesReference(imageUrl, reference)) {
+        const error = new Error('Reference thumbnail binding changed');
+        error.retryable = false;
+        throw error;
+      }
       signal?.throwIfAborted();
       if (activeScope === transport.scope && !inventory.known && !inventory.items.has(reference.id)) {
         inventory.register([reference]); updateProgress();
       }
-      const image = await boundedImage(s => transport.api.content(body.thumbnail_url, s), CONFIG.requestTimeoutSeconds * 1000, signal);
+      const image = await boundedImage(s => transport.api.content(imageUrl, s), CONFIG.requestTimeoutSeconds * 1000, signal);
       statistics.imageDownloads++;
       return image;
     }
@@ -5351,7 +5396,7 @@ SOFTWARE.
 
   // Small diagnostics for local verification. Reference names, credentials and URLs are not exposed here.
   Object.defineProperty(window, '__referenceMenuFastStatus', {
-    value: () => ({ ...statistics, version: '1.0.2', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
+    value: () => ({ ...statistics, version: '1.0.3', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
       windowBlurReleases: focusGate.windowBlurReleases, hoverPreviewOpen: Boolean(hoverPreview.target), hoverPreviewCached: hoverPreview.cache.entries.size,
       backgroundQueued: downloads.size, activeDownloads: downloads.active,
       activeBackgroundDownloads: downloads.activeBackground,

@@ -12,9 +12,9 @@ node --check scripts/build-extension.mjs
 node --test chatgpt-reference-menu.test.cjs
 ```
 
-Version 1.0.2 passes the syntax checks and 195 regression tests. Tests use mocked IndexedDB, fetch, authentication and navigation to cover search, user/account isolation, catalog collection, cache commits and expiry, download scheduling, cancellation, chat resume, refresh intervals, failure counts and UI localization.
+Version 1.0.3 passes the syntax checks and 196 regression tests. Tests use mocked IndexedDB, fetch, authentication and navigation to cover search, user/account isolation, catalog collection, cache commits and expiry, download scheduling, cancellation, chat resume, refresh intervals, failure counts and UI localization.
 
-Versions 1.0.1 and 1.0.2 came from code reviews of 1.0.0 and 1.0.1 plus live Chrome checks. Changes:
+Versions 1.0.1 through 1.0.3 came from code reviews of 1.0.0 and 1.0.1, live Chrome checks, and Firefox diagnostics. Changes:
 
 - **Cache start failures.** If starting a chat's cache fails (for example the list returns 429 or 5xx), the chat stops trying. It tries again only when the menu is opened again, the auth token rotates, the chat changes or the account changes. Before, a failure either left caching stuck until reload (1.0.0) or, in the first 1.0.1 draft, was retried on every successful request the app made.
 - **Token rotation.** Request headers that change per request (tracing, ranges, content type and similar) are not kept, and outgoing transports follow Fetch header-replacement semantics (`effectiveRequestHeaders`). When the app's token changes for the same user and account—including while initializing a stored or bootstrap catalog transport—only `Authorization` is replaced in the running downloads; their other headers stay as they were. Tokens are taken in the order requests were sent, in-flight `/me` identity resolution is awaited (and mismatched bearer tokens bypass stored catalogs), `/me` 401/403 responses or user switches advance the credential watermark and clear the previous auth context, so a slow response or cookie-only user switch cannot keep or restore an older token. Non-OK responses are ignored.
@@ -194,6 +194,8 @@ Version 1.0.0 was checked as follows:
 Version 1.0.1 was checked the same way: `web-ext lint` reported nothing, the production build reported 1.0.1 on `https://chatgpt.com/` and stayed off localhost, and the test build gave the 1.0.0 results above with no JavaScript errors. Menu selection behaved the same as 1.0.0 in a fully cached chat and while counts were still unverified. In a new chat after caching, the menu showed the stored thumbnails and the total, and a hovered row showed its stored large preview, with no list, lookup or image request. 1.0.0 showed neither there. Live ChatGPT has not been checked with 1.0.1, so the narrower button and menu recognition is confirmed only against the fixture and the official label strings.
 
 Version 1.0.2 passes all 195 regression tests, deterministic Firefox extension packaging, and a Chrome local fixture check verifying `118/2/120` caching, reload cache reuse, search, `255×340` hover preview, automatic expired-catalog pruning on mount/reload, wrapped inline mention pill `20×20` icon overlays under `img { max-width: 100%; }`, and zero JavaScript errors.
+
+Version 1.0.3 adds a fallback in `ThumbnailLoader.fetchReference` (`referenceTransport.download`) to `/backend-api/files/download/<file>?download_intent=false&inline=true` when `thumbnail_url` is null or empty while preserving host/file-binding validation and non-retryable rejection on binding mismatches or non-5xx lookup failures. Version 1.0.3 passes all 196 regression tests and deterministic Firefox extension packaging.
 
 ## Repository files
 

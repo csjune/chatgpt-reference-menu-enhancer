@@ -1875,13 +1875,19 @@ test('개별 조회는 기존 앱의 계정 요청 범위를 사용하고 메타
     input, undefined, 'https://chatgpt.com');
   const controller = new AbortController();
   await api.verify('AccountUserId_user~refimage_x', controller.signal);
+  await api.download('file_x', controller.signal);
   await api.list('next-page', controller.signal);
   assert.equal(calls[0].request.url, 'https://chatgpt.com/backend-api/files/library/reference-images/AccountUserId_user~refimage_x/thumbnail_url');
   assert.equal(calls[0].init.headers.get('ChatGPT-Account-ID'), 'account');
   assert.equal(calls[0].init.headers.has('x-client-request-id'), false);
   assert.equal(calls[0].request.credentials, 'include');
   assert.equal(calls[0].init.signal, controller.signal);
-  assert.equal(new URL(calls[1].request.url).searchParams.get('cursor'), 'next-page');
+  assert.equal(calls[1].request.url, 'https://chatgpt.com/backend-api/files/download/file_x?download_intent=false&inline=true');
+  assert.equal(calls[1].init.headers.get('ChatGPT-Account-ID'), 'account');
+  assert.equal(calls[1].init.headers.has('x-client-request-id'), false);
+  assert.equal(calls[1].request.credentials, 'include');
+  assert.equal(calls[1].init.signal, controller.signal);
+  assert.equal(new URL(calls[2].request.url).searchParams.get('cursor'), 'next-page');
 
   // Per Fetch spec, init.headers replaces input.headers instead of merging stale headers from input.
   const replacedCalls = [];
@@ -4000,7 +4006,7 @@ test('M6: 확장 빌드 스크립트는 CRLF, 메타데이터 오류, gecko_andr
   assert.equal(validSource.includes('@name:en'), false);
   assert.equal(validSource.includes('@description:en'), false);
   const meta = mod.readMetadata(crlfSource);
-  assert.equal(meta.version, '1.0.2');
+  assert.equal(meta.version, '1.0.3');
   assert.equal(meta.messages.en.name, 'ChatGPT Reference Menu Enhancer');
   assert.equal(meta.messages.ko.name, 'ChatGPT 참고 이미지 메뉴 가속');
   assert.ok(meta.matches.includes('https://chatgpt.com/*'));
@@ -5551,4 +5557,108 @@ test('M7·M8·M12·M13·L4·L9·래핑된 멘션 CSS: 만료 카탈로그 정리
   window.testSetFailed(failedDb);
   window.testStorage.onReconnect();
   assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, false, 'forced-close write failure must resume on reconnect');
+});
+
+test('thumbnail_url이 null이면 /files/download로 폴백하고 검증·비재시도 경계를 지킨다', async () => {
+  const seen = [];
+  let routeHandler = () => new Response('{}', { status: 404 });
+  const fakeFetch = async input => {
+    const url = typeof input === 'string' ? input : input.url;
+    seen.push(url);
+    return routeHandler(url);
+  };
+  const { window: w2 } = loadRuntime({
+    fetch: fakeFetch,
+    indexedDB: mockDatabase(),
+    expose: [
+      'window.testLoader = thumbnailLoader;',
+      'window.testTransport = () => ({ scope: JSON.stringify(["AccountUserId_u", "acc"]), api: referenceTransport(originalFetch, new Request("https://chatgpt.com/backend-api/files/library/reference-images?limit=50", { credentials: "include", headers: { "ChatGPT-Account-ID": "acc" } }), undefined, "https://chatgpt.com") });',
+    ],
+  });
+  const transport = w2.testTransport();
+
+  // 1. thumbnail_url: null -> /files/download/<file> full URL fallback succeeds.
+  seen.length = 0;
+  const itemOne = { id: 'AccountUserId_u~refimage_one', entity_name: 'One', asset_pointer: 'sediment://file_one', thumbnail_asset_pointer: null };
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+    if (url.includes('/backend-api/files/download/file_one?download_intent=false&inline=true')) {
+      return new Response(JSON.stringify({ status: 'success', download_url: 'https://chatgpt.com/backend-api/estuary/content?id=file_one&p=sig' }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('https://chatgpt.com/backend-api/estuary/content?id=file_one')) {
+      return new Response('img-one', { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const img1 = await w2.testLoader.fetchReference(itemOne, transport);
+  assert.equal(await img1.text(), 'img-one');
+  assert.equal(seen.some(u => u.includes('/backend-api/files/download/file_one?download_intent=false&inline=true')), true);
+
+  // 2. Relative /backend-api/estuary/content download_url resolves against location.origin.
+  seen.length = 0;
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: '' }), { headers: { 'Content-Type': 'application/json' } });
+    if (url.includes('/backend-api/files/download/file_one?')) {
+      return new Response(JSON.stringify({ status: 'success', download_url: '/backend-api/estuary/content?id=file_one&p=rel' }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url === 'https://chatgpt.com/backend-api/estuary/content?id=file_one&p=rel') {
+      return new Response('img-rel', { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const imgRel = await w2.testLoader.fetchReference(itemOne, transport);
+  assert.equal(await imgRel.text(), 'img-rel');
+
+  // 3. Distinct thumbnail_asset_pointer (404) -> falls back to asset_pointer (200).
+  seen.length = 0;
+  const splitItem = { id: 'AccountUserId_u~refimage_split', entity_name: 'Split', asset_pointer: 'sediment://file_asset', thumbnail_asset_pointer: 'sediment://file_thumb' };
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+    if (url.includes('/backend-api/files/download/file_thumb?')) return new Response('{}', { status: 404 });
+    if (url.includes('/backend-api/files/download/file_asset?')) {
+      return new Response(JSON.stringify({ download_url: 'https://chatgpt.com/backend-api/estuary/content?id=file_asset&p=sig' }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.startsWith('https://chatgpt.com/backend-api/estuary/content?id=file_asset')) {
+      return new Response('img-asset', { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const imgSplit = await w2.testLoader.fetchReference(splitItem, transport);
+  assert.equal(await imgSplit.text(), 'img-asset');
+
+  // 4. Non-null mismatched or untrusted thumbnail_url must NOT fall back and must be retryable === false.
+  for (const badThumb of ['https://chatgpt.com/backend-api/estuary/content?id=file_other', 'https://evil.example/file_one']) {
+    seen.length = 0;
+    routeHandler = () => new Response(JSON.stringify({ thumbnail_url: badThumb }), { headers: { 'Content-Type': 'application/json' } });
+    await assert.rejects(() => w2.testLoader.fetchReference(itemOne, transport), error => error.retryable === false);
+    assert.equal(seen.some(u => u.includes('/files/download/')), false, 'mismatched verify URL must never fall back to /files/download');
+  }
+
+  // 5. Fallback invalid/mismatched/protocol-relative download_url -> retryable === false.
+  for (const badDownload of ['//evil.example/file_one', 'https://chatgpt.com/backend-api/estuary/content?id=file_other']) {
+    routeHandler = url => {
+      if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ download_url: badDownload }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    await assert.rejects(() => w2.testLoader.fetchReference(itemOne, transport), error => error.retryable === false);
+  }
+
+  // 6. Fallback download_url: null or 404 -> retryable === false; 500 -> retryable === true.
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify({ download_url: null }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  await assert.rejects(() => w2.testLoader.fetchReference(itemOne, transport), error => error.retryable === false);
+
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+    return new Response('{}', { status: 404 });
+  };
+  await assert.rejects(() => w2.testLoader.fetchReference(itemOne, transport), error => error.retryable === false);
+
+  routeHandler = url => {
+    if (url.endsWith('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
+    return new Response('{}', { status: 500 });
+  };
+  await assert.rejects(() => w2.testLoader.fetchReference(itemOne, transport), error => error.retryable === true);
 });
