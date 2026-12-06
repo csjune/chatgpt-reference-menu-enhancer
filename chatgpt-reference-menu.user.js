@@ -10,7 +10,7 @@
 // @name:pt-BR         Menu de referências aprimorado para ChatGPT
 // @name:ru            Улучшенное меню референсов ChatGPT
 // @namespace          local.chatgpt.reference-menu
-// @version            1.0.3
+// @version            1.0.4
 // @description        Adds reference-name search, cached thumbnails and larger previews to ChatGPT image reference menus.
 // @description:ko     ChatGPT 이미지 참고 자료 메뉴에 이름 검색·썸네일 캐시·큰 미리보기를 추가합니다.
 // @description:ja     ChatGPT の画像参照メニューに、参照名の検索、サムネイルのキャッシュ、大きなプレビューを追加します。
@@ -83,7 +83,7 @@ SOFTWARE.
     hoverDiskBytes: 512 * 1024 * 1024,
     accessWriteDelayMs: 2000,
     accessWriteBatchSize: 128,
-    accessWriteIntervalMs: 60000,
+    accessWriteIntervalMs: 21600000,
   });
   const HOUR = 60 * 60 * 1000;
   const THUMBNAIL_LIFETIME = CONFIG.thumbnailDays * 24 * HOUR;
@@ -560,7 +560,7 @@ SOFTWARE.
   class ReferenceIndex {
     constructor() { this.byId = new Map(); this.byName = new Map(); this.byFile = new Map(); this.version = 0; }
     clear() { this.byId.clear(); this.byName.clear(); this.byFile.clear(); this.version++; }
-    files(item) { return new Set([item.asset_pointer, item.thumbnail_asset_pointer].map(fileKey).filter(Boolean)); }
+    files(item) { return new Set(referenceFiles(item)); }
     unlink(item) {
       for (const [map, key] of [[this.byName, item.entity_name], ...[...this.files(item)].map(file => [this.byFile, file])]) {
         const next = map.get(key)?.filter(ref => ref.id !== item.id);
@@ -662,6 +662,24 @@ SOFTWARE.
     return fileKey(reference?.thumbnail_asset_pointer) || fileKey(reference?.asset_pointer);
   }
 
+  function referenceFiles(reference) {
+    const thumb = fileKey(reference?.thumbnail_asset_pointer);
+    const asset = fileKey(reference?.asset_pointer);
+    if (thumb && asset && thumb !== asset) return [thumb, asset];
+    return thumb ? [thumb] : asset ? [asset] : [];
+  }
+
+  function resolveSameOriginUrl(rawUrl, origin = location.origin) {
+    if (typeof rawUrl !== 'string' || !rawUrl) return null;
+    return rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? new URL(rawUrl, origin).href : rawUrl;
+  }
+
+  async function waitUpTo(promise, milliseconds) {
+    let timer;
+    try { return await Promise.race([promise, new Promise(resolve => { timer = setTimeout(resolve, milliseconds); })]); }
+    finally { clearTimeout(timer); }
+  }
+
   function validThumbnail(record) {
     return typeof record?.dataUrl === 'string' && record.dataUrl.length <= 32768 &&
       /^data:image\/(?:webp|png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(record.dataUrl);
@@ -703,8 +721,7 @@ SOFTWARE.
     try {
       const parsed = new URL(url);
       if (!isAllowedReferenceImageUrl(parsed)) return false;
-      const pointers = [reference?.asset_pointer, reference?.thumbnail_asset_pointer].filter(Boolean);
-      const expectedFiles = new Set(pointers.map(fileKey).filter(Boolean));
+      const expectedFiles = new Set(referenceFiles(reference));
       if (!expectedFiles.size) return false;
       const paramFile = contentKey(parsed);
       if (paramFile) return expectedFiles.has(paramFile);
@@ -794,9 +811,16 @@ SOFTWARE.
   }
 
   // React stores DOM-side props and the fiber under per-build random suffixes.
+  const cachedReactKeys = new Map();
   function reactKey(node, prefix) {
-    try { return Object.getOwnPropertyNames(node).find(key => key.startsWith(prefix)) || null; }
-    catch { return null; }
+    if (!node || typeof node !== 'object') return null;
+    const cached = cachedReactKeys.get(prefix);
+    if (cached && cached in node) return cached;
+    try {
+      const found = Object.getOwnPropertyNames(node).find(key => key.startsWith(prefix)) || null;
+      if (found) cachedReactKeys.set(prefix, found);
+      return found;
+    } catch { return null; }
   }
   function reactFiber(node) {
     const key = reactKey(node, '__reactFiber$');
@@ -833,10 +857,22 @@ SOFTWARE.
     '(?:показать|посмотреть)\\s+(?:\\d+\\s+(?:использованн\\S*\\s+)?|использованн\\S*\\s+)референс',
   ].join('|') + ')', 'i');
 
+  const matchedReferenceButtons = new WeakMap();
   function referenceButton(target) {
     const node = target?.nodeType === 3 ? target.parentElement : target;
     const button = typeof node?.closest === 'function' ? node.closest('button') : null;
-    return button && REFERENCE_BUTTON_LABEL.test(button.getAttribute('aria-label') || '') ? button : null;
+    if (!button) return null;
+    const label = button.getAttribute('aria-label') || '';
+    const cached = matchedReferenceButtons.get(button);
+    if (cached && cached.label === label) return cached.matched ? button : null;
+    const matched = REFERENCE_BUTTON_LABEL.test(label);
+    matchedReferenceButtons.set(button, { label, matched });
+    return matched ? button : null;
+  }
+
+  function isClosedPopoverMenu(menu) {
+    try { return Boolean(menu?.closest?.('[popover]:not(:popover-open)')); }
+    catch { return false; }
   }
 
   function patchReactProps(element, keys, prepared, patch) {
@@ -1136,11 +1172,25 @@ SOFTWARE.
     }));
   }
 
+  const numberFormatters = new Map();
+  function formatLocalizedNumber(value, language) {
+    let formatter = numberFormatters.get(language);
+    if (!formatter && typeof Intl === 'object' && typeof Intl.NumberFormat === 'function') {
+      try {
+        formatter = new Intl.NumberFormat(language);
+        if (numberFormatters.size >= 16) numberFormatters.clear();
+        numberFormatters.set(language, formatter);
+      } catch { formatter = null; }
+    }
+    const numberValue = Number(value || 0);
+    return formatter ? formatter.format(numberValue) : numberValue.toLocaleString(language);
+  }
+
   function referenceStatus({ progress, matched = 0, query = '', pages = 0, refreshing = false, caching = false, checkingCache = false,
     catalogError = false, storageError = null, storageWriteFailed = false,
     previewProgress = null, previewCaching = false, previewPaused = false, readOnly = false, locale = uiLocale() }) {
     const language = resolveUiLocale(locale);
-    const number = value => Number(value || 0).toLocaleString(language);
+    const number = value => formatLocalizedNumber(value, language);
     const t = (key, values) => translateUi(key, values, language);
     const tokens = [];
     const add = (icon, label, value, busy = false, error = false) => tokens.push({ icon, label, value, busy, error });
@@ -1184,20 +1234,22 @@ SOFTWARE.
     return typeof props?.cacheKey === 'string' && typeof props.onRecreate === 'function' && Array.isArray(props.items) ? props : null;
   }
 
+  function matchesQueryAccount(query, accountId, personalUserId = null) {
+    const keyAccount = query?.queryKey?.[1];
+    if (accountId === undefined) return true;
+    if (accountId === null) return !keyAccount || (personalUserId ? keyAccount === personalUserId : true);
+    return keyAccount === accountId;
+  }
+
   // The provider's memo cache holds the react-query scope; its query cache holds the reference list for this provider.
   function referenceQuery(fiber, props, accountId, personalUserId = null) {
     const scope = (fiber.updateQueue?.memoCache?.data || []).flat().find(value =>
       value && typeof value.get === 'function' && value.queryClient && value.query);
     if (!scope?.queryClient?.getQueryCache) return null;
     const queries = scope.queryClient.getQueryCache().findAll({ queryKey: ['chatgpt-reference-images'] });
-    const matches = queries.filter(query => {
-      if (query.queryKey.length !== 3 || query.queryKey[2] !== props.cacheKey) return false;
-      if (accountId === undefined) return true;
-      if (accountId === null) {
-        return !query.queryKey[1] || (personalUserId ? query.queryKey[1] === personalUserId : true);
-      }
-      return query.queryKey[1] === accountId;
-    });
+    const matches = queries.filter(query =>
+      query.queryKey.length === 3 && query.queryKey[2] === props.cacheKey &&
+      matchesQueryAccount(query, accountId, personalUserId));
     const query = matches.find(candidate => candidate.observers?.length > 0) || matches[0] || null;
     return query ? { query, scope } : null;
   }
@@ -1553,19 +1605,22 @@ SOFTWARE.
       Object.assign(this, { cache, queue, load, scope, changed });
       this.inventory = new ThumbnailInventory(reference =>
         referenceFile(reference) ? previewKey('', reference) : null);
-      this.references = new Map(); this.tasks = new Map(); this.visible = new Set(); this.wanted = new Map(); this.paused = null;
+      this.references = new Map(); this.tasks = new Map(); this.pendingQueue = new Map();
+      this.visible = new Set(); this.wanted = new Map(); this.paused = null;
       this.storageFailed = new Set(); // Entry keys marked failed only because their disk write could not run.
       cache.protectionReady = false;
       cache.onRemoved = keys => this.removed(keys);
       cache.onReady = record => this.confirm(record);
     }
     current(entry) { return entry.transport.scope === this.scope() && this.references.get(entry.reference.id) === entry; }
-    register(scope, reference, transport, retrySet = null) {
-      if (scope !== this.scope()) return;
+    queueCap() { return Math.max((this.queue.backgroundLimit || 2) * 2, 4); }
+    isPriority(entry) { return this.visible.has(entry.reference.id) || this.wanted.has(entry.key); }
+    prepareEntry(scope, reference, transport, retrySet = null) {
+      if (scope !== this.scope()) return null;
       const key = previewKey(scope, reference), old = this.references.get(reference.id);
-      this.inventory.register([reference]);
       if (old?.key !== key) {
         if (old) {
+          this.pendingQueue.delete(old.key);
           const oldTask = this.tasks.get(old.key);
           if (oldTask) { oldTask.controller.abort(); this.tasks.delete(old.key); }
           this.cache.protectedKeys.delete(old.key);
@@ -1581,13 +1636,56 @@ SOFTWARE.
           this.inventory.mark(entry.signature, 'pending');
         }
       }
-      if (!this.paused && this.inventory.items.get(reference.id)?.status === 'pending') this.ensure(entry);
+      if (!this.paused && this.inventory.items.get(reference.id)?.status === 'pending' && !this.tasks.has(entry.key)) {
+        this.pendingQueue.set(entry.key, entry);
+      }
+      return entry;
+    }
+    register(scope, reference, transport, retrySet = null) {
+      if (scope !== this.scope()) return;
+      this.inventory.register([reference]);
+      this.prepareEntry(scope, reference, transport, retrySet);
+      this.pump();
       this.changed();
+    }
+    registerMany(scope, references, transport, retrySet = null) {
+      if (scope !== this.scope()) return;
+      this.inventory.register(references);
+      for (const reference of references) this.prepareEntry(scope, reference, transport, retrySet);
+      this.pump();
+      this.changed();
+    }
+    pump() {
+      if (this.paused || !this.pendingQueue.size) return;
+      for (const id of this.visible) {
+        const entry = this.references.get(id);
+        if (entry && this.pendingQueue.delete(entry.key) &&
+            this.current(entry) && this.inventory.items.get(id)?.status === 'pending') {
+          this.ensure(entry);
+        }
+      }
+      for (const key of this.wanted.keys()) {
+        const entry = this.pendingQueue.get(key);
+        if (!entry) continue;
+        this.pendingQueue.delete(key);
+        if (this.current(entry) && this.inventory.items.get(entry.reference.id)?.status === 'pending') {
+          this.ensure(entry);
+        }
+      }
+      const cap = this.queueCap();
+      for (const [key, entry] of this.pendingQueue) {
+        if (this.tasks.size >= cap) break;
+        this.pendingQueue.delete(key);
+        if (this.current(entry) && this.inventory.items.get(entry.reference.id)?.status === 'pending') {
+          this.ensure(entry);
+        }
+      }
     }
     finish(scope, references) {
       if (scope !== this.scope()) return;
       const ids = new Set(references.map(reference => reference.id));
       for (const [id, entry] of this.references) if (!ids.has(id)) {
+        this.pendingQueue.delete(entry.key);
         const stale = this.tasks.get(entry.key);
         if (stale) { stale.controller.abort(); this.tasks.delete(entry.key); }
         this.references.delete(id); this.cache.protectedKeys.delete(entry.key);
@@ -1597,12 +1695,18 @@ SOFTWARE.
         this.paused = null;
         Promise.allSettled([...this.tasks.values()].map(task => task.done)).then(() => {
           if (scope !== this.scope() || this.paused) return;
-          for (const entry of this.references.values()) if (this.inventory.items.get(entry.reference.id)?.status === 'pending') this.ensure(entry);
+          for (const entry of this.references.values()) {
+            if (this.inventory.items.get(entry.reference.id)?.status === 'pending' && !this.tasks.has(entry.key)) {
+              this.pendingQueue.set(entry.key, entry);
+            }
+          }
+          this.pump();
         });
-      }
+      } else this.pump();
       this.cache.prune().catch(() => {}); this.changed();
     }
     ensure(entry, override = null) {
+      this.pendingQueue.delete(entry.key);
       const existing = this.tasks.get(entry.key);
       if (existing && !existing.controller.signal.aborted) return existing;
       let resolve, reject;
@@ -1629,7 +1733,7 @@ SOFTWARE.
           signal.throwIfAborted();
           if (this.current(entry)) this.inventory.mark(entry.signature, 'ready');
         }, error => error.cacheStorageFailure || !this.current(entry));
-      }, task.controller.signal, () => this.visible.has(entry.reference.id) || this.wanted.has(entry.key)).catch(error => {
+      }, task.controller.signal, () => this.isPriority(entry)).catch(error => {
         task.reject(error);
         if (!this.current(entry) || task.controller.signal.aborted) return;
         if (error.cacheStorageFailure) {
@@ -1639,6 +1743,7 @@ SOFTWARE.
             if (!read) this.storageFailed.add(entry.key);
           }
           this.paused = error;
+          this.pendingQueue.clear();
           for (const other of this.references.values()) if (this.inventory.items.get(other.reference.id)?.status !== 'ready') {
             // Unchecked/aborted jobs are pending, not image failures.
             const pending = this.tasks.get(other.key);
@@ -1649,7 +1754,8 @@ SOFTWARE.
         } else if (error?.name !== 'AbortError') this.inventory.mark(entry.signature, 'failed');
       }).finally(() => {
         if (this.tasks.get(entry.key) === task) this.tasks.delete(entry.key);
-        if (!this.tasks.size && !this.paused) this.cache.prune().catch(() => {});
+        this.pump();
+        if (!this.tasks.size && !this.pendingQueue.size && !this.paused) this.cache.prune().catch(() => {});
         this.changed();
       });
       this.changed(); return task;
@@ -1659,13 +1765,14 @@ SOFTWARE.
       try { id = JSON.parse(record.key)[1]; } catch { return; }
       const entry = this.references.get(id);
       if (!entry || entry.key !== record.key || !this.current(entry)) return;
+      this.pendingQueue.delete(entry.key);
       this.inventory.mark(entry.signature, 'ready'); this.changed();
     }
     async request(reference, transport, signal, override) {
       signal?.throwIfAborted();
-      this.register(transport.scope, reference, transport);
+      this.inventory.register([reference]);
+      const entry = this.prepareEntry(transport.scope, reference, transport);
       if (this.paused) throw this.paused;
-      const entry = this.references.get(reference.id);
       if (!entry || !this.current(entry)) throw new DOMException('Preview account changed', 'AbortError');
       this.wanted.set(entry.key, (this.wanted.get(entry.key) || 0) + 1);
       const task = this.ensure(entry, override);
@@ -1688,19 +1795,27 @@ SOFTWARE.
         if (status === 'failed' && this.storageFailed.has(entry.key)) this.inventory.mark(entry.signature, 'pending');
       }
       this.storageFailed.clear();
-      for (const entry of this.references.values()) if (this.inventory.items.get(entry.reference.id)?.status === 'pending') this.ensure(entry);
+      for (const entry of this.references.values()) {
+        if (this.inventory.items.get(entry.reference.id)?.status === 'pending' && !this.tasks.has(entry.key)) {
+          this.pendingQueue.set(entry.key, entry);
+        }
+      }
+      this.pump();
       this.changed();
       return true;
     }
-    setVisible(ids) { this.visible = new Set(ids); this.queue.drain(); }
+    setVisible(ids) { this.visible = new Set(ids); this.pump(); this.queue.drain(); }
     removed(keys) {
       const removed = new Set(keys);
       for (const entry of this.references.values()) if (removed.has(entry.key) && this.inventory.items.get(entry.reference.id)?.status === 'ready') {
-        this.inventory.mark(entry.signature, 'pending'); if (!this.paused) this.ensure(entry);
+        this.inventory.mark(entry.signature, 'pending');
+        if (!this.paused && !this.tasks.has(entry.key)) this.pendingQueue.set(entry.key, entry);
       }
+      this.pump();
       this.changed();
     }
     reset() {
+      this.pendingQueue.clear();
       for (const task of this.tasks.values()) { task.reject(new DOMException('Preview account changed', 'AbortError')); task.controller.abort(); }
       this.tasks.clear(); this.references.clear(); this.visible.clear(); this.wanted.clear(); this.inventory.reset();
       this.paused = null; this.storageFailed.clear(); this.cache.protectedKeys.clear(); this.cache.protectionReady = false; this.changed();
@@ -1950,18 +2065,27 @@ SOFTWARE.
         state.rows = rows;
       }
       let changed = !same;
-      const affected = new Set(state.dirtyRows);
-      for (const id of state.dirtyIds || []) for (const row of state.rowsById?.get(id) || []) affected.add(row);
-      for (const name of state.dirtyNames) for (const row of state.rowsByLabel.get(name) || []) affected.add(row);
-      for (const row of affected) if (state.details.has(row)) {
+      const reattach = new Set(state.dirtyRows);
+      const rebind = new Set();
+      for (const id of state.dirtyIds || []) for (const row of state.rowsById?.get(id) || []) if (!reattach.has(row)) rebind.add(row);
+      for (const name of state.dirtyNames) for (const row of state.rowsByLabel.get(name) || []) {
+        if (reattach.has(row)) continue;
+        if (!state.details.get(row)?.id) reattach.add(row);
+        else rebind.add(row);
+      }
+      for (const row of reattach) if (state.details.has(row)) {
         this.detach(state, row); this.attach(state, row); changed = true;
+      }
+      for (const row of rebind) if (state.details.has(row)) {
+        if (this.bind(state, row)) changed = true;
       }
       state.dirtyRows.clear();
       state.dirtyIds?.clear();
       state.dirtyNames.clear();
       return changed;
     }
-    filter(state, query) {
+    filter(state, query, { force = false } = {}) {
+      if (!force && query === state.query) return false;
       const words = searchWords(query);
       const rows = [];
       for (const row of state.rows) {
@@ -1970,6 +2094,7 @@ SOFTWARE.
         if (match) rows.push(row);
       }
       state.filteredRows = rows; state.matched = rows.length; state.query = query;
+      return true;
     }
     visible(state, viewportHeight) {
       const bounds = state.menu.getBoundingClientRect();
@@ -2100,6 +2225,7 @@ SOFTWARE.
       return this.requests.get(cursor);
     }
     page(cursor) {
+      if (this.complete && this.pages.has(cursor)) return Promise.resolve(this.pages.get(cursor));
       if (!this.requests.has(cursor)) this.requests.set(cursor, withRetries(this.controller.signal, async () => {
         const response = await boundedImage(signal => this.request(cursor, signal), this.timeout, this.controller.signal);
         if (!response.ok) {
@@ -2125,6 +2251,7 @@ SOFTWARE.
         const pages = [...visited].map(cursor => this.pages.get(cursor));
         await this.onComplete(pages);
         this.complete = true;
+        this.requests.clear();
         return pages;
       })();
       return this.done;
@@ -2184,6 +2311,18 @@ SOFTWARE.
 
   const PREVIEW_PROCESSING = `fit-${CONFIG.hoverMaxWidth}x${CONFIG.hoverMaxHeight}-medium-v1`;
 
+  function createAccessWriteBatch(storage, store, isValid, enqueue = fn => fn()) {
+    return new AccessWriteBatch(batch => enqueue(() => storage.request(store, 'readwrite', table => {
+      for (const [key, accessedAt] of batch) {
+        const request = table.get(key);
+        request.onsuccess = () => {
+          const record = request.result;
+          if (record && isValid(record) && record.accessedAt < accessedAt) table.put({ ...record, accessedAt });
+        };
+      }
+    })));
+  }
+
   async function resizePreview(blob, { decode = value => createImageBitmap(value),
     createCanvas = () => document.createElement('canvas') } = {}) {
     const bitmap = await decode(blob);
@@ -2233,15 +2372,7 @@ SOFTWARE.
       this.protectionReady = true;
       this.onRemoved = () => {};
       this.onReady = () => {};
-      this.accessWrites = new AccessWriteBatch(batch => this.enqueue(() => storage.request('previews', 'readwrite', table => {
-        for (const [key, accessedAt] of batch) {
-          const request = table.get(key);
-          request.onsuccess = () => {
-            const record = request.result;
-            if (validPreview(record, this.disk) && record.accessedAt < accessedAt) table.put({ ...record, accessedAt });
-          };
-        }
-      })));
+      this.accessWrites = createAccessWriteBatch(storage, 'previews', record => validPreview(record, this.disk), task => this.enqueue(task));
     }
     get entries() { return this.memory.entries; }
     get bytes() { return this.memory.bytes; }
@@ -2361,7 +2492,7 @@ SOFTWARE.
         catch (error) { error.cacheStorageFailure = true; error.cacheStorageOperation = 'write'; throw error; }
         if (generation === this.generation && (this.versions.get(record.key) || 0) === version) this.onReady(record);
         // Maintenance failure is reported by Storage, but the image commit succeeded.
-        if (!background || !this.protectedKeys.has(record.key) || (this.protectionReady && ++this.backgroundWrites % 32 === 0)) {
+        if (!background || !this.protectedKeys.has(record.key)) {
           const cleanup = this.prune === PersistentPreviewCache.prototype.prune ? () => this.pruneNow() : () => this.prune();
           await cleanup().catch(() => {});
         }
@@ -2389,6 +2520,7 @@ SOFTWARE.
       this.reads.clear();
       this.writes.clear();
       this.invalidated.clear();
+      this.versions.clear();
       void this.accessWrites.flush();
       this.accessWrites.clear();
     }
@@ -2705,7 +2837,7 @@ SOFTWARE.
         this.finishOperation(operation, sequence);
         return result;
       } catch (error) {
-        if (this.finishOperation(operation, sequence, error) && mode === 'readonly' && retryRead) {
+        if (this.finishOperation(operation, sequence, error) && mode === 'readonly' && retryRead && !(this.openError && Date.now() < this.retryAt)) {
           // Recheck the exact failed read once, independently of the server fallback.
           // Never replay writes or retry indefinitely while storage remains unavailable.
           const retry = setTimeout(() => {
@@ -2806,7 +2938,21 @@ SOFTWARE.
       if (activeScope !== scope) return;
       inventory.register(items);
       this.indexReferences(items, complete);
-      if (complete) inventory.finish(items);
+      if (complete) {
+        inventory.finish(items);
+        const currentFiles = new Set();
+        for (const item of items) for (const file of referenceFiles(item)) currentFiles.add(file);
+        for (const file of referenceSources.keys()) if (!currentFiles.has(file)) referenceSources.delete(file);
+        for (const key of thumbnailCompleted) {
+          try { const [s, f] = JSON.parse(key); if (s === scope && !currentFiles.has(f)) thumbnailCompleted.delete(key); } catch {}
+        }
+        for (const key of thumbnailFailed) {
+          try { const [s, f] = JSON.parse(key); if (s === scope && !currentFiles.has(f)) thumbnailFailed.delete(key); } catch {}
+        }
+        for (const [key, entry] of thumbnailLoader.pendingQueue) {
+          if (entry.scope === scope && !currentFiles.has(entry.file)) thumbnailLoader.pendingQueue.delete(key);
+        }
+      }
       this.cacheReferences(scope, items, retrySet);
       if (complete && cacheAllowed()) previewLoader.finish(scope, items);
       updateProgress();
@@ -2817,11 +2963,13 @@ SOFTWARE.
       if (activeScope !== scope) return;
       const transport = activeTransport;
       const processed = new Set();
+      const previewItems = [];
       if (transport?.scope === scope) for (const reference of items) {
         const file = referenceFile(reference);
         if (!file) continue;
         referenceSources.set(file, { reference, transport });
-        if (processed.has(file)) { previewLoader.register(scope, reference, transport, retrySet); continue; }
+        previewItems.push(reference);
+        if (processed.has(file)) continue;
         processed.add(file);
         const key = JSON.stringify([scope, file]);
         if (retrySet && !retrySet.has(key)) {
@@ -2834,8 +2982,8 @@ SOFTWARE.
           inventory.mark(file, 'ready');
         } else if (thumbnailFailed.has(key)) inventory.mark(file, 'failed');
         else queueThumbnail(scope, file, signal => downloadReference(reference, transport, signal));
-        previewLoader.register(scope, reference, transport, retrySet);
       }
+      if (previewItems.length) previewLoader.registerMany(scope, previewItems, transport, retrySet);
       updateProgress();
     }
 
@@ -2987,11 +3135,8 @@ SOFTWARE.
         const bridge = nativeCatalog(node, activeAccount, userId);
         if (!bridge || this.published.get(bridge.query) === record || this.publishing.get(bridge.query) === record) continue;
         const apply = () => {
-          const accountMismatch = activeAccount === null
-            ? Boolean(bridge.query.queryKey[1] && (!userId || bridge.query.queryKey[1] !== userId))
-            : bridge.query.queryKey[1] !== activeAccount;
           if (!state.menu.isConnected || activeScope !== scope || this.records.get(scope) !== record ||
-              accountMismatch || bridge.query.queryKey[2] !== bridge.cacheKey) return;
+              !matchesQueryAccount(bridge.query, activeAccount, userId) || bridge.query.queryKey[2] !== bridge.cacheKey) return;
           this.published.set(bridge.query, record);
           try { bridge.scope.queryClient.setQueryData(bridge.query.queryKey, record.pages.flatMap(page => page.items)); }
           catch { /* A changed app bridge can still consume the fresh snapshot on the next open. */ }
@@ -3050,17 +3195,8 @@ SOFTWARE.
       this.memory = new Map();
       this.load = Promise.resolve();
       this.writeCount = 0;
-      this.accessWrites = new AccessWriteBatch(batch => this.storage.request('thumbnails', 'readwrite', table => {
-        for (const [key, accessedAt] of batch) {
-          const request = table.get(key);
-          request.onsuccess = () => {
-            const record = request.result;
-            if (record && usableThumbnail(record) && record.accessedAt < accessedAt) {
-              table.put({ ...record, accessedAt });
-            }
-          };
-        }
-      }));
+      this.pruning = null;
+      this.accessWrites = createAccessWriteBatch(storage, 'thumbnails', usableThumbnail);
     }
     activate(scope) {
       this.accessWrites.clear();
@@ -3083,6 +3219,17 @@ SOFTWARE.
           }
         }
         // Settle already-queued unstarted tasks for cached thumbnails immediately without dirtying accessedAt.
+        for (const [key, entry] of [...thumbnailLoader.pendingQueue]) {
+          if (entry.scope !== scope) continue;
+          const record = this.memory.get(key);
+          if (!usableThumbnail(record)) continue;
+          thumbnailLoader.pendingQueue.delete(key);
+          for (const job of pendingRequests) {
+            if (job.scope === scope && job.file === entry.file) job.cachedKey = key;
+          }
+          thumbnailCompleted.add(key);
+          inventory.mark(entry.file, 'ready');
+        }
         for (const [key, task] of [...thumbnailTasks]) {
           if (task.scope !== scope || task.started) continue;
           const record = this.memory.get(key);
@@ -3094,8 +3241,8 @@ SOFTWARE.
           }
           thumbnailCompleted.add(key);
           inventory.mark(task.file, 'ready');
-          paintFile(task.file, record);
         }
+        for (const state of mountedMenus.values()) scheduleMenuPaint(state);
         updateProgress();
         composerMentions.paintIcons();
       }).catch(() => { if (activeScope === scope) this.loadFailed = scope; });
@@ -3106,29 +3253,36 @@ SOFTWARE.
     }
 
     async pruneThumbnails() {
-      const allowEviction = Boolean(activeScope && inventory.known);
-      const protectedKeys = allowEviction
-        ? new Set([...inventory.items.values()].filter(item => item.file).map(item => JSON.stringify([activeScope, item.file])))
-        : new Set();
-      const removed = await this.storage.prune(protectedKeys, CONFIG.maxThumbnails, { allowEviction });
-      for (const key of removed || []) {
-        this.memory.delete(key);
-        thumbnailCompleted.delete(key);
-        storedThumbnails.records.delete(key);
-        storedThumbnails.knownKeys.delete(key);
-        let scope = null, file = null;
-        try {
-          const parsed = JSON.parse(key);
-          if (Array.isArray(parsed)) [scope, file] = parsed;
-        } catch { continue; }
-        if (file) releaseReadOnlyPending(file);
-        if (scope && scope === activeScope && file) {
-          inventory.mark(file, 'pending');
-          const source = referenceSources.get(file);
-          if (source) queueThumbnail(scope, file, signal => downloadReference(source.reference, source.transport, signal));
+      if (this.pruning) return this.pruning;
+      const run = (async () => {
+        const allowEviction = Boolean(activeScope && inventory.known);
+        const protectedKeys = allowEviction
+          ? new Set([...inventory.items.values()].filter(item => item.file).map(item => JSON.stringify([activeScope, item.file])))
+          : new Set();
+        const removed = await this.storage.prune(protectedKeys, CONFIG.maxThumbnails, { allowEviction });
+        for (const key of removed || []) {
+          this.memory.delete(key);
+          thumbnailCompleted.delete(key);
+          storedThumbnails.records.delete(key);
+          storedThumbnails.knownKeys.delete(key);
+          let scope = null, file = null;
+          try {
+            const parsed = JSON.parse(key);
+            if (Array.isArray(parsed)) [scope, file] = parsed;
+          } catch { continue; }
+          if (file) releaseReadOnlyPending(file);
+          if (scope && scope === activeScope && file) {
+            inventory.mark(file, 'pending');
+            const source = referenceSources.get(file);
+            if (source) queueThumbnail(scope, file, signal => downloadReference(source.reference, source.transport, signal));
+          }
         }
-      }
-      updateProgress();
+        updateProgress();
+      })().finally(() => {
+        if (this.pruning === run) this.pruning = null;
+      });
+      this.pruning = run;
+      return run;
     }
 
     async cachedThumbnail(key) {
@@ -3179,7 +3333,7 @@ SOFTWARE.
       storedThumbnails.misses.delete(key);
       this.accessWrites.prime(key, record.accessedAt);
       statistics.cachedThumbnails += 1;
-      if (++this.writeCount % 32 === 0) safely(this.pruneThumbnails());
+      this.writeCount += 1;
       if (activeScope === scope) {
         paintFile(file, record);
         composerMentions.paintIcons();
@@ -3195,6 +3349,7 @@ SOFTWARE.
       this.sources = new Map();
       this.pending = new Set();
       this.tasks = new Map();
+      this.pendingQueue = new Map();
       this.completed = new Set();
       this.failed = new Set();
       this.storageFailed = new Set(); // Keys failed only because cache storage could not be written.
@@ -3202,6 +3357,7 @@ SOFTWARE.
       this.visibleFiles = new Set();
       this.scheduled = false;
     }
+    queueCap() { return Math.max((this.downloads.backgroundLimit || 2) * 2, 4); }
     async downloadReference(reference, transport, signal) {
       const file = referenceFile(reference);
       return this.sharedImages.get(JSON.stringify([transport.scope, file]), s => this.fetchReference(reference, transport, s), signal);
@@ -3209,10 +3365,12 @@ SOFTWARE.
     async fetchReference(reference, transport, signal) {
       const response = await boundedImage(s => transport.api.verify(reference.id, s), CONFIG.requestTimeoutSeconds * 1000, signal);
       if (!response.ok) { const error = new Error('Reference thumbnail lookup failed'); error.retryable = response.status >= 500; throw error; }
-      const body = await response.json();
-      let imageUrl = body?.thumbnail_url;
-      if (imageUrl == null || imageUrl === '') {
-        const files = [...new Set([fileKey(reference?.thumbnail_asset_pointer), fileKey(reference?.asset_pointer)].filter(Boolean))];
+      let body;
+      try { body = await response.json(); }
+      catch { const error = new Error('Reference thumbnail lookup failed'); error.retryable = false; throw error; }
+      let imageUrl = resolveSameOriginUrl(body?.thumbnail_url);
+      if (!imageUrl) {
+        const files = referenceFiles(reference);
         if (!files.length || typeof transport.api.download !== 'function') {
           const error = new Error('Reference thumbnail unavailable');
           error.retryable = false;
@@ -3229,12 +3387,16 @@ SOFTWARE.
             if (fallback.status >= 500) throw lastError;
             continue;
           }
-          const fallbackBody = await fallback.json();
-          const rawUrl = fallbackBody?.download_url;
-          if (typeof rawUrl === 'string' && rawUrl) {
-            imageUrl = rawUrl.startsWith('/') && !rawUrl.startsWith('//')
-              ? new URL(rawUrl, location.origin).href
-              : rawUrl;
+          let fallbackBody;
+          try { fallbackBody = await fallback.json(); }
+          catch {
+            lastError = new Error('Reference download lookup failed');
+            lastError.retryable = false;
+            continue;
+          }
+          const resolved = resolveSameOriginUrl(fallbackBody?.download_url);
+          if (resolved) {
+            imageUrl = resolved;
             break;
           }
         }
@@ -3311,12 +3473,29 @@ SOFTWARE.
       if (!cacheAllowed() || !download) return;
       const key = JSON.stringify([scope, file]);
       if (this.tasks.has(key)) return;
+      const queued = this.pendingQueue.get(key);
+      if (queued) {
+        queued.download = download;
+        queued.localOnly = localOnly;
+        return;
+      }
+      this.failed.delete(key);
+      inventory.mark(file, 'pending');
+      if (this.visibleFiles.has(file) || this.tasks.size < this.queueCap()) {
+        this.startTask(key, scope, file, download, localOnly);
+      } else {
+        this.pendingQueue.set(key, { scope, file, download, localOnly });
+      }
+      updateProgress();
+    }
+
+    startTask(key, scope, file, download, localOnly = false) {
+      this.pendingQueue.delete(key);
       this.failed.delete(key);
       const controller = new AbortController();
       const task = { controller, file, scope, download, started: false, localOnly };
       this.tasks.set(key, task);
       inventory.mark(file, 'pending');
-      updateProgress();
       safely(this.downloads.run(async () => {
         if (controller.signal.aborted || activeScope !== scope) return;
         const cached = await cachedThumbnail(key);
@@ -3360,21 +3539,46 @@ SOFTWARE.
         inventory.mark(file, 'failed');
         if (error.cacheStorageFailure) {
           this.storageFailed.add(key);
-          this.lastWriteErrorDb = (!error.cacheConnectionFailure && !error.cachePaused)
-            ? (error.cacheStorageDb || null)
-            : null;
           // Only a pause caused solely by a lost connection is lifted automatically after reconnecting.
           if (!error.cachePaused) {
+            this.lastWriteErrorDb = !error.cacheConnectionFailure ? (error.cacheStorageDb || null) : null;
             storageWriteConnectionOnly = (!storageWriteFailed || storageWriteConnectionOnly) && Boolean(error.cacheConnectionFailure);
           }
           storageWriteFailed = true;
+          this.pendingQueue.clear();
           // The network is fine: native requests still waiting for this file fetch it themselves.
           releaseNativeImages(scope, file);
         } else this.settleNativeImages(scope, file, error.response || null, error.response ? undefined : error);
       }).finally(() => {
         if (this.tasks.get(key) === task) this.tasks.delete(key);
+        this.pumpQueue();
+        if (this.tasks.size === 0 && this.pendingQueue.size === 0 && !storageWriteFailed && thumbnailCache.writeCount > 0) {
+          thumbnailCache.writeCount = 0;
+          safely(pruneThumbnails());
+        }
         updateProgress();
       }));
+    }
+
+    pumpQueue() {
+      if (!cacheAllowed() || !activeScope || storageWriteFailed || !this.pendingQueue.size) return;
+      for (const file of this.visibleFiles) {
+        const key = JSON.stringify([activeScope, file]);
+        const entry = this.pendingQueue.get(key);
+        if (!entry) continue;
+        this.pendingQueue.delete(key);
+        if (entry.scope === activeScope && !this.tasks.has(key)) {
+          this.startTask(key, entry.scope, entry.file, entry.download, entry.localOnly);
+        }
+      }
+      const cap = this.queueCap();
+      for (const [key, entry] of this.pendingQueue) {
+        if (this.tasks.size >= cap) break;
+        this.pendingQueue.delete(key);
+        if (entry.scope === activeScope && !this.tasks.has(key)) {
+          this.startTask(key, entry.scope, entry.file, entry.download, entry.localOnly);
+        }
+      }
     }
 
     resumeAfterReconnect() {
@@ -3385,10 +3589,19 @@ SOFTWARE.
       this.storageFailed.clear();
       for (const key of keys) {
         this.failed.delete(key);
-        const [owner, file] = JSON.parse(key);
+        let owner, file;
+        try { [owner, file] = JSON.parse(key); } catch { continue; }
         const source = owner === scope ? referenceSources.get(file) : null;
         if (source) this.queueThumbnail(scope, file, signal => this.downloadReference(source.reference, source.transport, signal));
       }
+      for (const [file, source] of referenceSources) {
+        if (source.transport.scope !== scope) continue;
+        const key = JSON.stringify([scope, file]);
+        if (!this.completed.has(key) && !this.failed.has(key) && !this.tasks.has(key) && !this.pendingQueue.has(key)) {
+          this.queueThumbnail(scope, file, signal => this.downloadReference(source.reference, source.transport, signal));
+        }
+      }
+      this.pumpQueue();
       updateProgress();
       return true;
     }
@@ -3401,10 +3614,7 @@ SOFTWARE.
         for (const row of menuController.visibleRows(state)) {
           const ref = state.references.get(row);
           if (ref) visibleIds.add(ref.id);
-          for (const pointer of [ref?.asset_pointer, ref?.thumbnail_asset_pointer]) {
-            const file = fileKey(pointer);
-            if (file) this.visibleFiles.add(file);
-          }
+          for (const file of referenceFiles(ref)) this.visibleFiles.add(file);
         }
       }
       previewLoader.setVisible(visibleIds);
@@ -3429,6 +3639,7 @@ SOFTWARE.
           if (download) this.queueThumbnail(job.scope, job.file, download);
         }
       }
+      this.pumpQueue();
       this.downloads.drain(); // Re-evaluate queued priorities after a scroll or search.
       updateProgress();
     }
@@ -3497,9 +3708,7 @@ SOFTWARE.
         // Run in capture phase, before React starts regeneration. New application
         // requests must never join the preview-only queue during this operation.
         this.bypassUntil = Date.now() + CONFIG.selectedImageTimeoutSeconds * 1000;
-        for (const pointer of [ref.asset_pointer, ref.thumbnail_asset_pointer]) {
-          const file = fileKey(pointer);
-          if (!file) continue;
+        for (const file of referenceFiles(ref)) {
           if (activeScope) this.releaseNativeImages(activeScope, file);
           releaseReadOnlyPending(file);
         }
@@ -3541,8 +3750,11 @@ SOFTWARE.
           CONFIG.selectedImageTimeoutSeconds * 1000, operation.controller.signal);
         if (!current()) return;
         if (!response.ok) throw localizedUiError(response.status === 404 ? 'referenceNotFound' : 'verifyFailedRetry');
-        const body = await response.json();
-        if (!thumbnailMatchesReference(body.thumbnail_url, initial.reference)) {
+        let body;
+        try { body = await response.json(); }
+        catch { throw localizedUiError('verifyFailedRetry'); }
+        const verifiedUrl = resolveSameOriginUrl(body?.thumbnail_url);
+        if (!thumbnailMatchesReference(verifiedUrl, initial.reference)) {
           statistics.fastFallbacks += 1;
           state.notice = localizedNotice('refresh', 'waitingCatalog', true);
           this.passThrough.add(row);
@@ -3559,9 +3771,8 @@ SOFTWARE.
           updatedAt: bridge.query.state.dataUpdatedAt || 0,
         });
         this.bypassUntil = Date.now() + CONFIG.selectedImageTimeoutSeconds * 1000;
-        for (const pointer of [bridge.reference.asset_pointer, bridge.reference.thumbnail_asset_pointer]) {
-          const file = fileKey(pointer);
-          if (file) this.releaseNativeImages(transport.scope, file);
+        for (const file of referenceFiles(bridge.reference)) {
+          this.releaseNativeImages(transport.scope, file);
         }
         this.continueCatalog(bridge, transport);
         state.notice = localizedNotice('send', 'sendingRegeneration', true);
@@ -3594,7 +3805,6 @@ SOFTWARE.
       this.misses = misses;
       this.lookup = null;
     }
-    cancel() { this.lookup = null; }
     matches(key, row) { return this.lookup?.key === key && this.lookup.row === row; }
     open({ key, row, state = null, cursor = null, closeBefore = null, canOpen, show }) {
       if (this.matches(key, row)) {
@@ -3664,7 +3874,7 @@ SOFTWARE.
       const clean = items.map(cleanReference).filter(Boolean);
       const cleanOwner = verifiedOwner(clean);
       if (cleanOwner && userId && requestContext && !isVerifiedOwner(cleanOwner, userId, account)) {
-        safely(hydrateVerifiedOwners(userId, account).then(() => this.schedule()));
+        safely(hydrateVerifiedOwners(userId, account).then(added => { if (added) this.schedule(); }));
       }
       const snapshot = createCatalogSnapshot({
         scope: scopeForOwner(cleanOwner),
@@ -3745,17 +3955,26 @@ SOFTWARE.
       return null;
     }
 
-    syncReadOnlyRows(state) {
+    syncReadOnlyRows(state, force = false) {
+      if (this.isActiveScope()) {
+        if (state.readOnlyRefs?.size || state.readOnlyByFile?.size) {
+          state.readOnlyRefs.clear();
+          state.readOnlyByFile.clear();
+        }
+        state.lastReadOnlySnapshot = null;
+        return;
+      }
+      if (!state.rows) return;
+      const snapshot = this.readOnlySnapshot(state) || null;
+      if (!force && state.lastReadOnlySnapshot === snapshot && state.readOnlyRefs?.size) return;
+      state.lastReadOnlySnapshot = snapshot;
       state.readOnlyRefs?.clear();
       state.readOnlyByFile?.clear();
-      if (this.isActiveScope() || !state.rows) return;
       for (const row of state.rows) {
         const ref = this.rowReference(row, state);
         if (!ref) continue;
         state.readOnlyRefs?.set(row, ref);
-        for (const pointer of [ref.asset_pointer, ref.thumbnail_asset_pointer]) {
-          const file = fileKey(pointer);
-          if (!file) continue;
+        for (const file of referenceFiles(ref)) {
           const bucket = state.readOnlyByFile?.get(file) || new Set();
           bucket.add(row);
           state.readOnlyByFile?.set(file, bucket);
@@ -3804,10 +4023,14 @@ SOFTWARE.
           return;
         }
         if (!this.isActiveScope()) return;
-        const [owner, file] = JSON.parse(record.key);
+        let owner, file;
+        try { [owner, file] = JSON.parse(record.key); }
+        catch { return; }
         if (owner !== activeScope) return;
         thumbnailMemory.delete(record.key);
         thumbnailCompleted.delete(record.key);
+        storedThumbnails.records.delete(record.key);
+        storedThumbnails.knownKeys.delete(record.key);
         inventory.mark(file, 'pending');
         safely(storage.delete('thumbnails', record.key));
         for (const job of pendingRequests) {
@@ -3869,10 +4092,10 @@ SOFTWARE.
       const refresh = backgroundCatalogs.get(activeScope);
       const status = referenceStatus({ progress, matched: state.matched, query: state.input?.value, pages,
         refreshing: Boolean(refresh?.servingSnapshot && sessionRunning(refresh)),
-        caching: thumbnailTasks.size > 0,
+        caching: thumbnailTasks.size > 0 || (!storageWriteFailed && thumbnailLoader.pendingQueue.size > 0),
         checkingCache: storage.checkingReads,
         catalogError, storageError: storage.lastError, storageWriteFailed, previewProgress: previewLoader.inventory.summary(),
-        previewCaching: previewLoader.tasks.size > 0, previewPaused: Boolean(previewLoader.paused) });
+        previewCaching: previewLoader.tasks.size > 0 || previewLoader.pendingQueue.size > 0, previewPaused: Boolean(previewLoader.paused) });
       renderUiStatus(state.status, status);
     }
 
@@ -3950,8 +4173,8 @@ SOFTWARE.
       image.hidden = status !== 'ready';
       image.alt = reference.entity_name;
       caption.textContent = reference.entity_name;
-      const notice = (icon, key, busy = false) => {
-        this.previewNotice = localizedNotice(icon, key, busy);
+      const notice = (icon, messageKey, busy = false) => {
+        this.previewNotice = localizedNotice(icon, messageKey, busy);
         renderUiStatus(message, this.previewNotice);
       };
       const loading = () => notice('refresh', 'previewLoading', true);
@@ -3969,7 +4192,11 @@ SOFTWARE.
         };
         image.onerror = () => {
           if (hoverPreview.target?.key !== key) return;
-          hoverPreview.cache.delete(key);
+          if (context.stored) {
+            hoverPreview.cache.memory.delete(key);
+            this.readOnlyPreviewMisses.add(key);
+            composerMentions.storedMisses.add(key);
+          } else hoverPreview.cache.delete(key);
           image.hidden = true;
           message.hidden = false;
           failed();
@@ -4099,11 +4326,11 @@ SOFTWARE.
       return state;
     }
 
-    filterRows(state) {
-      this.rows.filter(state, state.input.value);
+    filterRows(state, force = false) {
+      const filtered = this.rows.filter(state, state.input.value, { force });
       if (hoverPreview.target && !hoverPreview.current(hoverPreview.target.context)) hoverPreview.close();
       this.showStatus(state);
-      this.scheduleMenuPaint(state);
+      if (filtered || force) this.scheduleMenuPaint(state);
     }
 
     scheduleMenuPaint(state) {
@@ -4138,11 +4365,8 @@ SOFTWARE.
         }
         state.references.set(row, ref);
         const scope = activeScope;
-        for (const pointer of [ref.asset_pointer, ref.thumbnail_asset_pointer]) {
-          const key = fileKey(pointer);
-          if (key) {
-            const bucket = state.rowsByFile.get(key) || new Set(); bucket.add(row); state.rowsByFile.set(key, bucket);
-          }
+        for (const key of referenceFiles(ref)) {
+          const bucket = state.rowsByFile.get(key) || new Set(); bucket.add(row); state.rowsByFile.set(key, bucket);
         }
         const key = JSON.stringify([scope, file]);
         if (verifiedOwner([ref]) === scopeOwner(scope)) {
@@ -4188,10 +4412,14 @@ SOFTWARE.
           }
           throw new Error('Local thumbnail unavailable');
         };
+        const queued = thumbnailLoader.pendingQueue.get(key);
         const task = thumbnailTasks.get(key);
         if (task && !task.started) {
           task.download = local;
           task.localOnly = localOnly;
+        } else if (queued) {
+          queued.download = local;
+          queued.localOnly = localOnly;
         } else if (!task) queueThumbnail(activeScope, file, local, { localOnly });
       }
     }
@@ -4209,6 +4437,7 @@ SOFTWARE.
       nativeBridge.pruneSelection();
       for (const menu of document.querySelectorAll('[role="menu"]')) {
         let state = this.mounted.get(menu);
+        if (!state && isClosedPopoverMenu(menu)) continue;
         const items = [...menu.querySelectorAll('[role="menuitem"]')];
         const controlled = Boolean(menu.id && lastButton && lastButton.getAttribute('aria-controls') === menu.id);
         // Only rows rendered for a reference (React key AccountUserId_…~refimage_…) identify the menu;
@@ -4225,8 +4454,8 @@ SOFTWARE.
         state.lastItemCount = items.length;
         const libraryItems = items.filter(isLibraryMenuItem);
         const synced = this.rows.sync(state, libraryItems);
-        this.syncReadOnlyRows(state);
-        if (synced) this.filterRows(state);
+        this.syncReadOnlyRows(state, synced);
+        if (synced) this.filterRows(state, true);
         else this.showStatus(state);
       }
       if (activeScope && catalogController.indexed && backgroundCatalogs.get(activeScope)?.servingSnapshot &&
@@ -4343,9 +4572,9 @@ SOFTWARE.
           if (row) for (const state of this.mounted.values()) if (state.menu.contains(row)) state.dirtyRows.add(row);
           changed = true;
         }
-        if (changed) { this.prepareReferenceButtons(); this.schedule(); }
+        if (changed) this.schedule();
       });
-      this.observer.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true,
+      this.observer.observe(document.body, { childList: true, subtree: true, attributes: true,
         attributeFilter: ['aria-label', 'aria-expanded', 'aria-controls', 'data-state', 'aria-selected', 'aria-current', 'data-prompt-link-href'] });
       document.addEventListener('load', event => {
         const image = event.target;
@@ -4368,32 +4597,39 @@ SOFTWARE.
 
   const verifiedOwners = new Map();
   const ownerHydrations = new Map();
+  const hydratedOwnerBuckets = new Set();
   function ownerScopeBucketKey(identity, account = null) {
     return JSON.stringify([identity, account ?? null]);
   }
   function recordVerifiedOwner(identity, account, owner) {
-    if (!identity || !owner) return;
+    if (!identity || !owner) return false;
     const key = ownerScopeBucketKey(identity, account);
     let set = verifiedOwners.get(key);
     if (!set) { set = new Set(); verifiedOwners.set(key, set); }
+    const added = !set.has(owner);
     set.add(owner);
+    return added;
   }
   function hydrateVerifiedOwners(identity, account = null) {
-    if (!identity) return Promise.resolve();
+    if (!identity) return Promise.resolve(false);
     const bucketKey = ownerScopeBucketKey(identity, account);
+    if (hydratedOwnerBuckets.has(bucketKey)) return Promise.resolve(false);
     const existing = ownerHydrations.get(bucketKey);
     if (existing) return existing;
     const expectedAccount = account || 'server-verified';
     const pending = storage.request('catalogs', 'readonly', table => table.getAll()).then(records => {
-      if (userId !== identity) return;
+      if (userId !== identity) return false;
+      let added = false;
       for (const record of records || []) {
         if (!validCatalogRecord(record, { expectedIdentity: identity })) continue;
         try {
           const [owner, recordAccount] = JSON.parse(record.key);
-          if (owner && recordAccount === expectedAccount) recordVerifiedOwner(identity, account, owner);
+          if (owner && recordAccount === expectedAccount && recordVerifiedOwner(identity, account, owner)) added = true;
         } catch {}
       }
-    }).catch(() => {}).finally(() => {
+      hydratedOwnerBuckets.add(bucketKey);
+      return added;
+    }).catch(() => false).finally(() => {
       if (ownerHydrations.get(bucketKey) === pending) ownerHydrations.delete(bucketKey);
     });
     ownerHydrations.set(bucketKey, pending);
@@ -4430,18 +4666,19 @@ SOFTWARE.
       return null;
     }
     indexScope(scope) {
-      if (!scope) return Promise.resolve(new Set());
+      if (!scope) return Promise.resolve(false);
       const existing = this.indexedScopes.get(scope);
       if (existing) return existing;
-      const pending = storage.request('thumbnails', 'readonly', table => table.getAll()).then(records => {
-        const keys = new Set();
-        for (const record of records || []) {
-          if (scopeOwner(record?.key) === scope && usableThumbnail(record)) {
-            this.knownKeys.add(record.key);
-            keys.add(record.key);
+      const pending = storage.request('thumbnails', 'readonly', table =>
+        typeof table.getAllKeys === 'function' ? table.getAllKeys() : table.getAll()).then(entries => {
+        for (const entry of entries || []) {
+          if (typeof entry === 'string') {
+            if (scopeOwner(entry) === scope && !this.misses.has(entry)) this.knownKeys.add(entry);
+          } else if (scopeOwner(entry?.key) === scope && usableThumbnail(entry)) {
+            this.knownKeys.add(entry.key);
           }
         }
-        return keys;
+        return true;
       }).catch(error => {
         if (this.indexedScopes.get(scope) === pending) this.indexedScopes.delete(scope);
         throw error;
@@ -4577,7 +4814,7 @@ SOFTWARE.
       if (!scope) {
         this.storedLookup = null;
         closeMention();
-        safely(hydrateVerifiedOwners(identity, account).then(() => schedule()));
+        safely(hydrateVerifiedOwners(identity, account).then(added => { if (added) schedule(); }));
         return;
       }
       const reference = { id, entity_name: found.row.textContent.trim(), ...pointers };
@@ -4597,8 +4834,8 @@ SOFTWARE.
     }
 
     // The reference id and image pointers of a suggestion row or an inserted mention pill.
-    reference(host) {
-      const pill = host.matches(REFERENCE_PILL) ? referencePill(host.getAttribute('data-prompt-link-href')) : null;
+    reference(host, isPill = host.matches(REFERENCE_PILL), pillHref = isPill ? host.getAttribute('data-prompt-link-href') : null) {
+      const pill = isPill ? referencePill(pillHref) : null;
       const id = pill ? pill.id : mentionReferenceId(host);
       const owner = referenceOwner(id);
       const pointers = owner ? pill?.pointers || mentionImagePointers(host) : null;
@@ -4611,29 +4848,41 @@ SOFTWARE.
     paintIcons() {
       for (const host of document.querySelectorAll(`${MENTION_SECTIONS} [data-list-navigation-item], ${REFERENCE_PILL}`)) {
         if (this.skipped.has(host)) continue;
+        const existing = this.covers.get(host);
+        const isPill = host.matches(REFERENCE_PILL);
+        const pillHref = isPill ? host.getAttribute('data-prompt-link-href') : null;
+        if (existing?.img.isConnected && existing.owner && this.ownerScope(existing.owner) === existing.scope &&
+            (isPill ? existing.href === pillHref : existing.id === mentionReferenceId(host))) {
+          continue;
+        }
         const box = mentionIconBox(host);
         if (!box) continue; // An off-screen placeholder row has no icon yet.
-        const reference = this.reference(host);
+        const reference = this.reference(host, isPill, pillHref);
         const file = reference ? referenceFile(reference.pointers) : null;
-        const existing = this.covers.get(host);
         if (!file) {
           if (existing) { existing.img.remove(); this.covers.delete(host); }
-          if (host.matches(REFERENCE_PILL) || !mentionReferenceId(host)) this.skipped.add(host);
+          if (!isPill && !mentionReferenceId(host)) this.skipped.add(host);
           continue;
         }
         const scope = this.ownerScope(reference.owner);
         if (!scope) {
           if (existing) { existing.img.remove(); this.covers.delete(host); }
           if (userId && requestContext) {
-            safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(() => schedule()));
+            safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(added => { if (added) schedule(); }));
           }
           continue;
         }
         const key = JSON.stringify([scope, file]);
-        if (existing?.key === key && existing.img.isConnected) continue;
+        if (existing?.key === key && existing.img.isConnected) {
+          existing.href = pillHref;
+          existing.id = reference.id;
+          existing.owner = reference.owner;
+          existing.scope = scope;
+          continue;
+        }
         if (existing) { existing.img.remove(); this.covers.delete(host); }
         const url = this.thumbnail(key);
-        if (url) this.cover(host, box, key, url);
+        if (url) this.cover(host, box, key, url, { href: pillHref, id: reference.id, owner: reference.owner, scope });
       }
     }
 
@@ -4644,7 +4893,7 @@ SOFTWARE.
       return null;
     }
 
-    cover(host, box, key, url) {
+    cover(host, box, key, url, meta = {}) {
       const hostRect = host.getBoundingClientRect(), rect = box.getBoundingClientRect();
       if (!hostRect.width || !rect.width || !rect.height) return;
       const scaleX = box.offsetWidth > 0 ? rect.width / box.offsetWidth : (host.offsetWidth > 0 ? hostRect.width / host.offsetWidth : 1);
@@ -4678,7 +4927,7 @@ SOFTWARE.
         }
       };
       // Mark before inserting so the observer ignores this host's own icon churn and our insertion.
-      const cover = { img, key, shaped: false };
+      const cover = { img, key, shaped: false, href: meta.href ?? null, id: meta.id ?? null, owner: meta.owner ?? null, scope: meta.scope ?? null };
       this.covers.set(host, cover);
       this.shape(host, cover);
       host.append(img);
@@ -4728,7 +4977,7 @@ SOFTWARE.
     releaseNativeImages, beforeReferenceSelection
   } = bindMethods(nativeBridge);
   const {
-    visible, findRow, paint, paintFile, updateProgress, showStatus,
+    visible, findRow, paintFile, updateProgress, showStatus,
     findReferenceButton, loadHoverPreview, showHoverPreview,
     scheduleMenuPaint, updateMenus, schedule, mount
   } = bindMethods(menuController);
@@ -4738,7 +4987,6 @@ SOFTWARE.
   const catalogs = catalogController.records;
   const referenceIndex = catalogController.index;
   const referencesByName = referenceIndex.byName;
-  const referencesByFile = referenceIndex.byFile;
   const thumbnailMemory = thumbnailCache.memory;
   const inventory = new ThumbnailInventory();
   const referencesById = referenceIndex.byId;
@@ -4869,6 +5117,7 @@ SOFTWARE.
     storedThumbnails.indexedScopes.clear();
     storedThumbnails.knownKeys.clear();
     storedThumbnails.misses.clear();
+    hydratedOwnerBuckets.clear();
     menuController.readOnlyPreviewMisses.clear();
     composerMentions.storedMisses.clear();
     thumbnailCache.reloadAfterReconnect();
@@ -4896,7 +5145,7 @@ SOFTWARE.
     if (activeTransport && (activeAccount ?? null) === (account ?? null)) {
       activeTransport.api.setAuthorization?.(clean.get('Authorization'));
     }
-    if (userId) safely(hydrateVerifiedOwners(userId, account ?? null).then(() => schedule()));
+    if (userId) safely(hydrateVerifiedOwners(userId, account ?? null).then(added => { if (added) schedule(); }));
     publishCredentials();
   }
   function publishCredentials() {
@@ -4910,6 +5159,7 @@ SOFTWARE.
 
   function dropCatalogScope(scope, { local = false } = {}) {
     catalogController.invalidations.set(scope, (catalogController.invalidations.get(scope) || 0) + 1);
+    hydratedOwnerBuckets.clear();
     if (readOnlyCatalog?.scope === scope) readOnlyCatalog = null;
     if (scope === activeScope) {
       verifiedAt = 0;
@@ -4951,7 +5201,6 @@ SOFTWARE.
       thumbnailLoader.sharedImages.clear();
       activeTransport = null;
       void accessWrites.flush();
-      accessWrites.clear();
       inventory.reset();
       clearReferenceIndex();
       referenceSources.clear();
@@ -4963,6 +5212,7 @@ SOFTWARE.
       backgroundCatalogs.clear();
       nativeBridge.bypassUntil = 0;
       verifiedAt = 0;
+      thumbnailLoader.pendingQueue.clear();
       for (const task of thumbnailTasks.values()) task.controller.abort();
       thumbnailTasks.clear();
       thumbnailCompleted.clear();
@@ -5016,6 +5266,9 @@ SOFTWARE.
     pendingBootstrap = null;
     verifiedOwners.clear();
     ownerHydrations.clear();
+    hydratedOwnerBuckets.clear();
+    catalogController.records.clear();
+    collectedPageCounts.clear();
     if (clearIdentity) userId = null;
     else catalogEpoch += 1;
     readOnlyCatalog = null;
@@ -5049,7 +5302,7 @@ SOFTWARE.
       identityAuth = request.headers.get('Authorization') || null;
       observeCredentials(request.headers, request.credentialSequence);
       publishCredentials();
-      safely(hydrateVerifiedOwners(userId, request.headers.get('ChatGPT-Account-ID') ?? null).then(() => schedule()));
+      safely(hydrateVerifiedOwners(userId, request.headers.get('ChatGPT-Account-ID') ?? null).then(added => { if (added) schedule(); }));
       return response;
     });
     const tracked = pending.catch(() => {}).finally(() => {
@@ -5069,9 +5322,7 @@ SOFTWARE.
 
   async function requestIdentityTrusted(request) {
     if (identityPromise) {
-      let timer;
-      await Promise.race([identityPromise, new Promise(resolve => { timer = setTimeout(resolve, 2000); })]);
-      clearTimeout(timer);
+      await waitUpTo(identityPromise, 2000);
       request.signal?.throwIfAborted();
     }
     return syncRequestIdentityTrusted(request);
@@ -5124,10 +5375,14 @@ SOFTWARE.
       if (!firstResponse.ok) return fail();
       const firstBody = await firstResponse.clone().json();
       if (epoch !== catalogEpoch) return firstResponse;
-      const owner = Array.isArray(firstBody.items) ? verifiedOwner(firstBody.items) : null;
-      if (Array.isArray(firstBody.items) && firstBody.items.length && !owner) return fail();
+      const items = Array.isArray(firstBody.items) ? firstBody.items : null;
+      const owner = items ? verifiedOwner(items) : null;
+      if (items && items.length && !owner) return fail();
       const currentScope = scopeKey(owner || userId, account || 'server-verified');
-      if (!currentScope) return fail();
+      if (!currentScope) {
+        if (items && !items.length && !userId) return firstResponse;
+        return fail();
+      }
       if (owner) {
         recordVerifiedOwner(userId, account, owner);
         const provisionalScope = scopeKey(userId, account || 'server-verified');
@@ -5238,15 +5493,16 @@ SOFTWARE.
       await pendingBootstrap.promise.catch(() => null);
       signal?.throwIfAborted();
       const coalesced = activeScope && activeAccount === account ? backgroundCatalogs.get(activeScope) : null;
-      const ready = activeScope && activeAccount === account ? await loadCatalog(activeScope).catch(() => null) : null;
-      if (ready && activeScope === coalesced?.scope && activeAccount === account) return serveCatalog(ready, signal);
+      const coalescedScope = activeScope;
+      const ready = coalescedScope && activeAccount === account ? await loadCatalog(coalescedScope).catch(() => null) : null;
+      if (ready && activeScope === coalescedScope && activeAccount === account) return serveCatalog(ready, signal);
       if (servesPages(coalesced)) return waitCatalogPageOrPerform(coalesced, null, signal, request);
     }
     return bootstrapCatalog(request, account);
   }
 
   function menusNeedSync(file) {
-    if (mountedMenus.size === 0 && document.querySelector('[role="menu"]')) return true;
+    if (mountedMenus.size === 0 && [...document.querySelectorAll('[role="menu"]')].some(menu => !isClosedPopoverMenu(menu))) return true;
     for (const state of mountedMenus.values()) {
       if (!state.menu.isConnected) continue;
       if (state.lastItemCount !== undefined) {
@@ -5264,11 +5520,7 @@ SOFTWARE.
     const { file, kind } = avatar;
     const referenceOpen = mountedMenus.size > 0 || lastButton?.getAttribute('aria-expanded') === 'true';
     if (!cacheAllowed()) {
-      if (referenceOpen && pendingCatalogRoot) {
-        let timer;
-        await Promise.race([pendingCatalogRoot, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
-        clearTimeout(timer);
-      }
+      if (referenceOpen && pendingCatalogRoot) await waitUpTo(pendingCatalogRoot, 5000);
       if (menusNeedSync(file)) updateMenus();
       const hit = menuController.findReadOnlyRow(file);
       if (!hit) return null;
@@ -5282,11 +5534,7 @@ SOFTWARE.
       if (cacheAllowed() || Date.now() < nativeBridge.bypassUntil || !menuController.findReadOnlyRow(file)) return null;
       return holdReadOnlyRequest(file, request.signal, detachedDownload(originalFetch, request.input, request.init));
     }
-    if (referenceOpen && catalogBarrier) {
-      let timer;
-      await Promise.race([catalogBarrier, new Promise(resolve => { timer = setTimeout(resolve, 5000); })]);
-      clearTimeout(timer);
-    }
+    if (referenceOpen && catalogBarrier) await waitUpTo(catalogBarrier, 5000);
     if (menusNeedSync(file)) updateMenus();
     const hit = findRow(file);
     if (activeScope && hit && !storageWriteFailed) {
@@ -5322,11 +5570,12 @@ SOFTWARE.
     let url;
     try { url = new URL(input instanceof Request ? input.url : input, location.href); }
     catch { return originalFetch(input, init); }
-    if (url.origin !== location.origin) return originalFetch(input, init);
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin !== location.origin) return originalFetch(input, init);
     syncChatRoute();
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const headers = effectiveRequestHeaders(input, init);
-    const request = { input, init, url, method, headers, signal: init?.signal || (input instanceof Request ? input.signal : undefined),
+    const signal = init && 'signal' in init ? init.signal : (input instanceof Request ? input.signal : undefined);
+    const request = { input, init, url, method, headers, signal,
       credentialSequence: ++credentialRequests, perform: () => originalFetch(input, init) };
 
     const deletedId = deletedChatId(url, method, input, init);
@@ -5396,9 +5645,9 @@ SOFTWARE.
 
   // Small diagnostics for local verification. Reference names, credentials and URLs are not exposed here.
   Object.defineProperty(window, '__referenceMenuFastStatus', {
-    value: () => ({ ...statistics, version: '1.0.3', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
+    value: () => ({ ...statistics, version: '1.0.4', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
       windowBlurReleases: focusGate.windowBlurReleases, hoverPreviewOpen: Boolean(hoverPreview.target), hoverPreviewCached: hoverPreview.cache.entries.size,
-      backgroundQueued: downloads.size, activeDownloads: downloads.active,
+      backgroundQueued: downloads.size + thumbnailLoader.pendingQueue.size, activeDownloads: downloads.active,
       activeBackgroundDownloads: downloads.activeBackground,
       thumbnailsReady: inventory.summary().ready, thumbnailsFailed: inventory.summary().failed,
       thumbnailProgress: inventory.summary(), catalogFetchFailed: catalogError, cacheStorageFailed: storageWriteFailed,

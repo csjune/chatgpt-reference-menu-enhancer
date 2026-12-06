@@ -3,7 +3,7 @@
 // Usage: node scripts/build-extension.mjs [--out dist]
 // Output: <out>/firefox/ (unpacked, for about:debugging or web-ext) and
 //         <out>/chatgpt-reference-menu-enhancer-<version>-firefox.zip (for addons.mozilla.org).
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync, copyFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
@@ -44,7 +44,7 @@ export function readMetadata(source) {
       version.split('.').some(part => Number(part) > 65535)) {
     throw new Error(`@version ${version} is not a valid extension version`);
   }
-  const statusVersion = text.match(/__referenceMenuFastStatus[\s\S]{0,200}\bversion:\s*'([^']+)'/)?.[1];
+  const statusVersion = text.match(/__referenceMenuFastStatus[\s\S]{0,300}\bversion:\s*(['"])([^'"]+)\1/)?.[2];
   if (!statusVersion || statusVersion !== version) {
     throw new Error(`Runtime status version ${statusVersion || '(missing)'} does not match @version ${version}`);
   }
@@ -54,6 +54,14 @@ export function readMetadata(source) {
     const locale = key.match(/^(?:name|description):(.+)$/)?.[1];
     if (locale && !Object.hasOwn(LOCALES, locale)) {
       throw new Error(`Unsupported @${key} locale`);
+    }
+  }
+  const uiMessagesMatch = text.match(/const UI_MESSAGES\s*=\s*Object\.freeze\(Object\.fromEntries\(Object\.entries\((\{[\s\S]*?\})\)\.map\(/);
+  if (!uiMessagesMatch) throw new Error('Missing UI_MESSAGES table in userscript');
+  const uiMessagesBlock = uiMessagesMatch[1];
+  for (const locale of Object.keys(LOCALES)) {
+    if (!new RegExp(`"${locale.replace('-', '\\-')}"\\s*:\\s*\\{`).test(uiMessagesBlock)) {
+      throw new Error(`UI_MESSAGES is missing locale ${locale}`);
     }
   }
   const messages = {};
@@ -115,8 +123,8 @@ export function buildManifest(meta, { extraMatches = [], extraScripts = [] } = {
 
 function assertSafeOutputDir(rootOut, outDir) {
   if (!existsSync(rootOut)) return;
-  const stat = statSync(rootOut);
-  if (!stat.isDirectory()) throw new Error(`Refusing to overwrite non-directory output path: ${outDir}`);
+  const stat = lstatSync(rootOut);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`Refusing to overwrite non-directory output path: ${outDir}`);
   const entries = readdirSync(rootOut);
   if (!entries.length) return;
   const manifestPath = join(rootOut, 'manifest.json');
@@ -152,7 +160,7 @@ export function buildExtension(outDir, { extraMatches = [], extraFiles = {}, use
     }
     resolvedExtra.push([posixRel, file, text]);
   }
-  const manifest = buildManifest(meta, { extraMatches, extraScripts: resolvedExtra.map(([posixRel]) => posixRel) });
+  const manifest = buildManifest(meta, { extraMatches, extraScripts: resolvedExtra.map(([posixRel]) => posixRel).filter(p => /\.m?js$/i.test(p)) });
   assertSafeOutputDir(rootOut, outDir);
   rmSync(rootOut, { recursive: true, force: true });
   mkdirSync(join(rootOut, 'icons'), { recursive: true });
@@ -188,21 +196,24 @@ export function zipDirectory(dir, zipPath) {
   for (const file of listFiles(dir)) {
     const name = Buffer.from(relative(dir, file).split(sep).join('/'));
     const data = readFileSync(file);
-    const packed = deflateRawSync(data, { level: 9 });
+    const deflated = deflateRawSync(data, { level: 9 });
+    const useStore = deflated.length >= data.length;
+    const method = useStore ? 0 : 8;
+    const payload = useStore ? data : deflated;
     const crc = crc32(data);
     const header = Buffer.alloc(30);
     header.writeUInt32LE(0x04034b50, 0); header.writeUInt16LE(20, 4); header.writeUInt16LE(0x0800, 6);
-    header.writeUInt16LE(8, 8); header.writeUInt16LE(0, 10); header.writeUInt16LE(0x21, 12);
-    header.writeUInt32LE(crc, 14); header.writeUInt32LE(packed.length, 18); header.writeUInt32LE(data.length, 22);
+    header.writeUInt16LE(method, 8); header.writeUInt16LE(0, 10); header.writeUInt16LE(0x21, 12);
+    header.writeUInt32LE(crc, 14); header.writeUInt32LE(payload.length, 18); header.writeUInt32LE(data.length, 22);
     header.writeUInt16LE(name.length, 26); header.writeUInt16LE(0, 28);
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
-    central.writeUInt16LE(0x0800, 8); central.writeUInt16LE(8, 10); central.writeUInt16LE(0, 12); central.writeUInt16LE(0x21, 14);
-    central.writeUInt32LE(crc, 16); central.writeUInt32LE(packed.length, 20); central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(0x0800, 8); central.writeUInt16LE(method, 10); central.writeUInt16LE(0, 12); central.writeUInt16LE(0x21, 14);
+    central.writeUInt32LE(crc, 16); central.writeUInt32LE(payload.length, 20); central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(name.length, 28); central.writeUInt32LE(offset, 42);
-    locals.push(header, name, packed);
+    locals.push(header, name, payload);
     centrals.push(central, name);
-    offset += header.length + name.length + packed.length;
+    offset += header.length + name.length + payload.length;
   }
   const centralSize = centrals.reduce((n, b) => n + b.length, 0);
   const end = Buffer.alloc(22);
