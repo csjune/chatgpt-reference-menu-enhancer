@@ -19,8 +19,6 @@ A userscript that makes the reference-image menu on ChatGPT images faster to use
 
 Your userscript manager keeps the script up to date. To install it by hand instead, create a new script with the full contents of [chatgpt-reference-menu.user.js](chatgpt-reference-menu.user.js).
 
-A Firefox extension built from the same script is being prepared and is not on addons.mozilla.org yet. To try it now, run `node scripts/build-extension.mjs` and load `dist/firefox/manifest.json` from `about:debugging`. A temporary add-on is removed when Firefox closes. Keep only one of the extension and the userscript enabled.
-
 ## How to use
 
 1. In a saved chat, click a generated image's reference icon, or type @ in the message box. Either one starts saving references for that chat.
@@ -48,6 +46,6 @@ The menu still closes when you click outside it, press Escape, click the referen
 
 ## More
 
-- [Development and local verification](docs/DEVELOPMENT.md): tests, the mock page and version history.
+- [Development and local verification](docs/DEVELOPMENT.md): tests and the local mock page.
 - [Greasy Fork page](https://greasyfork.org/scripts/605271). It syncs the script and its descriptions in ten languages ([greasyfork/](greasyfork/)) from this repository's `main` branch.
 - License: [MIT](LICENSE)

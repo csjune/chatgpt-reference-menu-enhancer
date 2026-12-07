@@ -2,12 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
-const zlib = require('node:zlib');
-const { CONFIG, matchesSearch, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, validThumbnail, fresh, catalogBody, createCatalogSnapshot, validCatalogRecord, detachedDownload, boundedImage,
-  thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, DownloadQueue,
-  ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, CatalogSession, waitWithSignal, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition,
+const { CONFIG, matchesSearch, fileKey, pointerFileHex, contentKey, scopeKey, scopeKeyRange, verifiedOwner, cleanReference, validThumbnail, fresh, catalogBody, detachedDownload, boundedImage,
+  thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, DownloadQueue, IndexedPendingSet,
+  ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, CatalogSession, waitWithSignal, isReconnectedStorageError, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition,
   ReferenceIndex, AccessWriteBatch, MenuRows, ReferenceClickGate, ReferenceFocusGate, REFERENCE_HOVER_EVENTS, nativeCatalog,
-  referenceButton, referenceStatus, referenceNotice, referenceRefreshState, UI_MESSAGES, resolveUiLocale, uiLocale, translateUi, UI_ICONS, glyphPosition, renderUiStatus,
+  referenceButton, referenceStatus, referenceNotice, referenceRefreshState, UI_MESSAGES, resolveUiLocale, uiLocale, translateUi, glyphPosition, renderUiStatus,
   mentionReferenceId, mentionHighlighted, highlightedMention, mentionImagePointers, referenceOwner, mentionIconBox, referencePill,
   RecentMisses } = require('./chatgpt-reference-menu.user.js');
 
@@ -991,112 +990,121 @@ function mockDatabase(hooks = {}) {
   const stores = new Map();
   const DELETED = Symbol('deleted');
   let schemaVersion = 0;
-  const db = {
-    close() {},
-    createObjectStore(name) {
-      if (stores.has(name)) throw new Error('Object store already exists');
-      stores.set(name, new Map()); return { createIndex() {} };
-    },
-    transaction(name, mode) {
-      const table = stores.get(name);
-      const staged = new Map();
-      let pending = 0;
-      let committing = false;
-      const readEntry = key => (staged.has(key) ? (staged.get(key) === DELETED ? undefined : staged.get(key)) : table.get(key));
-      const allEntries = () => {
-        const merged = new Map(table);
-        for (const [key, value] of staged) {
-          if (value === DELETED) merged.delete(key);
-          else merged.set(key, value);
-        }
-        return [...merged.values()];
-      };
-      const scheduleCommit = async () => {
-        if (committing || tx.aborted) return;
-        committing = true;
-        try {
-          await hooks.commit?.(name, mode);
-          if (tx.aborted) return;
+  const createConnection = () => {
+    let closed = false;
+    const db = {
+      get closed() { return closed; },
+      close() { closed = true; },
+      createObjectStore(name) {
+        if (stores.has(name)) throw new Error('Object store already exists');
+        stores.set(name, new Map()); return { createIndex() {} };
+      },
+      transaction(name, mode) {
+        if (closed) throw new DOMException('The database connection is closing.', 'InvalidStateError');
+        const table = stores.get(name);
+        const staged = new Map();
+        let pending = 0;
+        let committing = false;
+        const readEntry = key => (staged.has(key) ? (staged.get(key) === DELETED ? undefined : staged.get(key)) : table.get(key));
+        const allEntries = () => {
+          const merged = new Map(table);
           for (const [key, value] of staged) {
-            if (value === DELETED) table.delete(key);
-            else table.set(key, value);
+            if (value === DELETED) merged.delete(key);
+            else merged.set(key, value);
           }
-          tx.oncomplete?.();
-        } catch (error) {
-          tx.error = error;
-          tx.onerror?.();
-        }
-      };
-      const queueRequest = run => {
-        pending += 1;
-        const request = { result: undefined };
-        queueMicrotask(() => {
-          if (tx.aborted) { pending -= 1; return; }
+          return [...merged.values()];
+        };
+        const scheduleCommit = async () => {
+          if (committing || tx.aborted) return;
+          committing = true;
           try {
-            request.result = run();
-            request.onsuccess?.();
+            await hooks.commit?.(name, mode, db);
+            if (tx.aborted) return;
+            for (const [key, value] of staged) {
+              if (value === DELETED) table.delete(key);
+              else table.set(key, value);
+            }
+            tx.oncomplete?.();
           } catch (error) {
-            tx.aborted = true;
             tx.error = error;
-            tx.onerror?.();
-          } finally {
-            pending -= 1;
-            if (pending === 0 && !tx.aborted) scheduleCommit();
+            tx.onerror?.({ target: { error } });
           }
-        });
-        return request;
-      };
-      const tx = {
-        abort() {
-          tx.aborted = true;
-          tx.error = new DOMException('Aborted', 'AbortError');
-          queueMicrotask(() => tx.onabort?.());
-        },
-        objectStore: () => ({
-          get: key => queueRequest(() => readEntry(key)),
-          getAll: () => queueRequest(() => allEntries()),
-          getAllKeys: () => queueRequest(() => allEntries().map(record => record.key)),
-          count: () => queueRequest(() => allEntries().length),
-          put: record => { staged.set(record.key, structuredClone(record)); return { result: record.key }; },
-          delete: key => { staged.set(key, DELETED); return {}; },
-          index: field => ({
-            openCursor: () => {
-              const request = { result: null };
-              const rows = allEntries().sort((a, b) => (a[field] ?? 0) - (b[field] ?? 0));
-              let index = 0;
-              const step = () => {
-                pending += 1;
-                queueMicrotask(() => {
-                  if (tx.aborted) { pending -= 1; return; }
-                  try {
-                    if (index < rows.length) {
-                      const value = rows[index++];
-                      request.result = { value, delete: () => { staged.set(value.key, DELETED); }, continue: () => step() };
-                    } else request.result = null;
-                    request.onsuccess?.();
-                  } catch (error) {
-                    tx.aborted = true;
-                    tx.error = error;
-                    tx.onerror?.();
-                  } finally {
-                    pending -= 1;
-                    if (pending === 0 && !tx.aborted) scheduleCommit();
-                  }
-                });
-              };
-              step();
-              return request;
-            },
+        };
+        const queueRequest = run => {
+          pending += 1;
+          const request = { result: undefined, error: null };
+          queueMicrotask(() => {
+            if (tx.aborted) { pending -= 1; return; }
+            try {
+              request.result = run();
+              request.onsuccess?.();
+            } catch (error) {
+              tx.aborted = true;
+              request.error = error;
+              tx.error = error;
+              tx.onerror?.({ target: request });
+            } finally {
+              pending -= 1;
+              if (pending === 0 && !tx.aborted) scheduleCommit();
+            }
+          });
+          return request;
+        };
+        const tx = {
+          abort() {
+            tx.aborted = true;
+            tx.error = new DOMException('Aborted', 'AbortError');
+            queueMicrotask(() => tx.onabort?.({ target: tx }));
+          },
+          objectStore: () => ({
+            get: key => queueRequest(() => readEntry(key)),
+            getAll: () => queueRequest(() => allEntries()),
+            getAllKeys: () => queueRequest(() => allEntries().map(record => record.key)),
+            count: () => queueRequest(() => allEntries().length),
+            put: record => { staged.set(record.key, structuredClone(record)); return { result: record.key }; },
+            delete: key => { staged.set(key, DELETED); return {}; },
+            index: field => ({
+              openCursor: () => {
+                const request = { result: null, error: null };
+                const rows = allEntries().sort((a, b) => (a[field] ?? 0) - (b[field] ?? 0));
+                let index = 0;
+                const step = () => {
+                  pending += 1;
+                  queueMicrotask(() => {
+                    if (tx.aborted) { pending -= 1; return; }
+                    try {
+                      if (index < rows.length) {
+                        const value = rows[index++];
+                        request.result = { value, delete: () => { staged.set(value.key, DELETED); }, continue: () => step() };
+                      } else request.result = null;
+                      request.onsuccess?.();
+                    } catch (error) {
+                      tx.aborted = true;
+                      request.error = error;
+                      tx.error = error;
+                      tx.onerror?.({ target: request });
+                    } finally {
+                      pending -= 1;
+                      if (pending === 0 && !tx.aborted) scheduleCommit();
+                    }
+                  });
+                };
+                step();
+                return request;
+              },
+            }),
           }),
-        }),
-      };
-      queueMicrotask(() => {
-        if (pending === 0 && !tx.aborted) scheduleCommit();
-      });
-      return tx;
-    },
+        };
+        queueMicrotask(() => {
+          if (pending === 0 && !tx.aborted) scheduleCommit();
+        });
+        return tx;
+      },
+    };
+    return db;
   };
   return { stores, open(name, version = 1) {
+    const db = createConnection();
     const request = { result: db };
     queueMicrotask(() => {
       if (version > schemaVersion) {
@@ -1723,17 +1731,21 @@ test('연속 스크롤의 그리기는 프레임당 한 번만 예약하고 닫�
   let measurements = 0;
   const { window } = loadRuntime({ fetch: async () => new Response('{}'), innerHeight: 1000, document: { hidden: false },
     requestAnimationFrame: fn => frames.push(fn), expose: ['window.testMenu = menuController;'] });
-  const state = { filteredRows: [], menu: { isConnected: true, getBoundingClientRect: () => {
+  const state = { rows: [], filteredRows: [], references: new Map(), menu: { isConnected: true, getBoundingClientRect: () => {
     measurements++; return { top: 0, bottom: 300 };
   } } };
+  window.testMenu.mounted.set(state.menu, state);
   for (let i = 0; i < 100; i++) window.testMenu.scheduleMenuPaint(state);
   assert.equal(frames.length, 1);
-  frames.shift()(); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(measurements, 1);
-  window.testMenu.scheduleMenuPaint(state); state.menu.isConnected = false;
   frames.shift()();
   assert.equal(measurements, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  const afterPump = measurements;
+  window.testMenu.scheduleMenuPaint(state); state.menu.isConnected = false;
+  frames.shift()();
+  assert.equal(measurements, afterPump);
   assert.equal(state.paintScheduled, false);
+  window.testMenu.mounted.delete(state.menu);
 });
 
 test('첫 페이지 응답 전에 메뉴를 닫아도 검증 후 전체 캐싱을 이어간다', async () => {
@@ -3156,7 +3168,11 @@ function createDomStub({ lang = 'en', hidden = true, selectors = () => [] } = {}
       const idx = this.parentElement.children.indexOf(this);
       if (idx >= 0) this.parentElement.children.splice(idx, 1);
       this.parentElement = null;
-      this.isConnected = false;
+      const disconnect = node => {
+        node.isConnected = false;
+        for (const c of node.children || []) disconnect(c);
+      };
+      disconnect(this);
     }
     setAttribute(name, value) {
       this.attributes[name] = String(value);
@@ -3176,6 +3192,12 @@ function createDomStub({ lang = 'en', hidden = true, selectors = () => [] } = {}
       list.push(fn);
       this.listeners.set(type, list);
     }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
     dispatchEvent(event) {
       for (const fn of this.listeners.get(event.type) || []) fn(event);
     }
@@ -3192,6 +3214,9 @@ function createDomStub({ lang = 'en', hidden = true, selectors = () => [] } = {}
       if (s === '[role="menuitem"]') return this.getAttribute('role') === 'menuitem';
       if (s === '[data-leading-icon-slot="menu"]') return this.getAttribute('data-leading-icon-slot') === 'menu';
       if (s === '[data-ref-fast-thumbnail]') return this.dataset.refFastThumbnail !== undefined;
+      if (s === '[data-ref-fast-icon]') return this.dataset.refFastIcon !== undefined;
+      if (s === '[data-ref-fast-controls]') return this.dataset.refFastControls !== undefined;
+      if (s === '[data-ref-fast-preview]') return this.dataset.refFastPreview !== undefined;
       if (s === '[data-ref-fast-mention-icon]') return this.dataset.refFastMentionIcon !== undefined;
       if (s === 'img:not([data-ref-fast-thumbnail])') return this.tagName === 'IMG' && this.dataset.refFastThumbnail === undefined;
       if (s === 'img:not([data-ref-fast-mention-icon])') return this.tagName === 'IMG' && this.dataset.refFastMentionIcon === undefined;
@@ -3999,124 +4024,13 @@ test('M5: saveThumbnail은 대소문자 무관 Content-Type을 허용하고 vali
   window.testCache.accessWrites.clear();
 });
 
-test('M6: 확장 빌드 스크립트는 CRLF, 메타데이터 오류, gecko_android 142, $ 이스케이프, 중첩 파일, 결정적 ZIP을 처리한다', async () => {
-  const mod = await import('./scripts/build-extension.mjs');
-  const os = await import('node:os');
-  const path = await import('node:path');
-  const validSource = fs.readFileSync(require.resolve('./chatgpt-reference-menu.user.js'), 'utf8');
-  const crlfSource = validSource.replace(/\n/g, '\r\n');
-  assert.equal(validSource.includes('@name:en'), false);
-  assert.equal(validSource.includes('@description:en'), false);
-  const meta = mod.readMetadata(crlfSource);
-  assert.equal(meta.version, validSource.match(/\/\/ @version\s+(\S+)/)[1]);
-  assert.equal(meta.version, '1.0.4');
-  assert.equal(meta.messages.en.name, 'ChatGPT Reference Menu Enhancer');
-  assert.equal(meta.messages.ko.name, 'ChatGPT 참고 이미지 메뉴 가속');
-  assert.ok(meta.matches.includes('https://chatgpt.com/*'));
-
-  for (const [label, broken] of [
-    ['leading zero version', validSource.replace(/\/\/ @version\s+\S+/, '// @version            01.0.0')],
-    ['version mismatch', validSource.replace(/\bversion:\s*'[^']+'/, "version: '9.9.9'")],
-    ['empty name', validSource.replace(/\/\/ @name\s+.*/, '// @name')],
-    ['bad grant', validSource.replace(/\/\/ @grant\s+none/, '// @grant              GM_xmlhttpRequest')],
-    ['bad run-at', validSource.replace(/\/\/ @run-at\s+document-start/, '// @run-at             document-end')],
-    ['bad sandbox', validSource.replace(/\/\/ @sandbox\s+raw/, '// @sandbox            JavaScript')],
-    ['missing noframes', validSource.replace(/\/\/ @noframes\r?\n/, '')],
-    ['missing match', validSource.replace(/\/\/ @match\s+https:\/\/chatgpt\.com\/\*\r?\n/, '')],
-    ['bad match', validSource.replace(/\/\/ @match\s+https:\/\/chatgpt\.com\/\*/, '// @match              http://chatgpt.com/*')],
-  ]) {
-    assert.notEqual(broken, validSource, `test fixture did not mutate ${label}`);
-    assert.throws(() => mod.readMetadata(broken), `expected failure for ${label}`);
-  }
-
-  const manifest = mod.buildManifest(meta);
-  assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, '140.0');
-  assert.equal(manifest.browser_specific_settings.gecko_android.strict_min_version, '142.0');
-
-  assert.equal(mod.escapeMessage('Cost $1 and $NAME'), 'Cost $$1 and $$NAME');
-  assert.deepEqual(mod.parseCliArgs(['--out', 'custom-out']), { out: path.resolve('custom-out') });
-  assert.deepEqual(mod.parseCliArgs(['--out=custom-out']), { out: path.resolve('custom-out') });
-  assert.throws(() => mod.parseCliArgs(['--out']));
-  assert.throws(() => mod.parseCliArgs(['--bogus']));
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-ext-test-'));
-  try {
-    const crlfUserscript = path.join(tmpDir, 'crlf.user.js');
-    const sourceWithDollar = validSource.replace(/\/\/ @description\s+/, '// @description        Save $1 ');
-    assert.notEqual(sourceWithDollar, validSource, 'description replacement did not match');
-    fs.writeFileSync(crlfUserscript, sourceWithDollar.replace(/\n/g, '\r\n'), 'utf8');
-    const outDir = path.join(tmpDir, 'dist');
-    fs.mkdirSync(outDir, { recursive: true });
-    const staleZip = path.join(outDir, 'chatgpt-reference-menu-enhancer-0.9.0-firefox.zip');
-    fs.writeFileSync(staleZip, 'stale');
-
-    const first = mod.packageExtension({ out: outDir, userscriptPath: crlfUserscript });
-    assert.equal(fs.existsSync(staleZip), false, 'stale zip must be deleted');
-    const enMessages = JSON.parse(fs.readFileSync(path.join(first.unpacked, '_locales/en/messages.json'), 'utf8'));
-    assert.match(enMessages.extDescription.message, /\$\$1/);
-    const copiedScript = fs.readFileSync(path.join(first.unpacked, 'reference-menu.js'), 'utf8');
-    assert.equal(copiedScript.includes('\r'), false, 'reference-menu.js must be normalized to LF');
-
-    const extraDir = path.join(tmpDir, 'extra-ext');
-    mod.buildExtension(extraDir, {
-      userscriptPath: crlfUserscript,
-      extraFiles: { 'nested/dir/init.js': 'console.log(1);', 'README.txt': 'note', 'rand.bin': Buffer.alloc(64, 0) },
-    });
-    assert.equal(fs.readFileSync(path.join(extraDir, 'nested/dir/init.js'), 'utf8'), 'console.log(1);');
-    const extraManifest = JSON.parse(fs.readFileSync(path.join(extraDir, 'manifest.json'), 'utf8'));
-    assert.deepEqual(extraManifest.content_scripts[0].js, ['nested/dir/init.js', 'reference-menu.js']);
-    // Incompressible data uses stored method (0) instead of expanding under deflate.
-    const binDir = path.join(tmpDir, 'bin-ext');
-    fs.mkdirSync(binDir, { recursive: true });
-    const incompressible = Buffer.from(Array.from({ length: 256 }, (_, i) => (i * 73 + 41) & 255));
-    fs.writeFileSync(path.join(binDir, 'noise.bin'), incompressible);
-    const binZip = path.join(tmpDir, 'bin.zip');
-    mod.zipDirectory(binDir, binZip);
-    assert.equal(fs.readFileSync(binZip).readUInt16LE(8), 0, 'incompressible ZIP entry should be stored uncompressed');
-    // Symlink output paths are rejected via lstatSync.
-    const symlinkTarget = path.join(tmpDir, 'real-dir');
-    const symlinkOut = path.join(tmpDir, 'symlink-out');
-    fs.mkdirSync(symlinkTarget, { recursive: true });
-    try {
-      fs.symlinkSync(symlinkTarget, symlinkOut);
-      assert.throws(() => mod.buildExtension(symlinkOut, { userscriptPath: crlfUserscript }), /non-directory/);
-    } catch (error) {
-      if (error?.code !== 'EPERM' && error?.code !== 'ENOTSUP') throw error;
-    }
-
-    const zipBytes1 = fs.readFileSync(first.zip);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    const second = mod.packageExtension({ out: outDir, userscriptPath: crlfUserscript });
-    const zipBytes2 = fs.readFileSync(second.zip);
-    assert.equal(Buffer.compare(zipBytes1, zipBytes2), 0, 'ZIP build must be byte-identical across runs');
-
-    // Verify ZIP entries inflate cleanly and match CRC-32 + unpacked bytes.
-    const zipEntries = [];
-    let offset = 0;
-    while (offset + 4 <= zipBytes1.length && zipBytes1.readUInt32LE(offset) === 0x04034b50) {
-      const compression = zipBytes1.readUInt16LE(offset + 8);
-      const crc = zipBytes1.readUInt32LE(offset + 14);
-      const compSize = zipBytes1.readUInt32LE(offset + 18);
-      const uncompSize = zipBytes1.readUInt32LE(offset + 22);
-      const nameLen = zipBytes1.readUInt16LE(offset + 26);
-      const extraLen = zipBytes1.readUInt16LE(offset + 28);
-      const dataStart = offset + 30 + nameLen + extraLen;
-      const entryName = zipBytes1.toString('utf8', offset + 30, offset + 30 + nameLen);
-      const rawData = zipBytes1.subarray(dataStart, dataStart + compSize);
-      const inflated = compression === 8 ? zlib.inflateRawSync(rawData) : rawData;
-      assert.equal(inflated.length, uncompSize, `entry ${entryName} size mismatch`);
-      assert.equal(zlib.crc32(inflated) >>> 0, crc, `entry ${entryName} CRC-32 mismatch`);
-      zipEntries.push({ entryName, inflated });
-      offset = dataStart + compSize;
-    }
-    const zipManifest = zipEntries.find(e => e.entryName === 'manifest.json');
-    const zipScript = zipEntries.find(e => e.entryName === 'reference-menu.js');
-    assert.ok(zipManifest && zipScript, 'manifest.json and reference-menu.js must be present in ZIP');
-    assert.equal(Buffer.compare(zipManifest.inflated, fs.readFileSync(path.join(first.unpacked, 'manifest.json'))), 0);
-    assert.equal(Buffer.compare(zipScript.inflated, fs.readFileSync(path.join(first.unpacked, 'reference-menu.js'))), 0);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+test('유저스크립트 @version 메타데이터와 진단 상태 version이 일치한다', () => {
+  const source = fs.readFileSync(require.resolve('./chatgpt-reference-menu.user.js'), 'utf8');
+  const metaVersion = source.match(/\/\/ @version\s+(\S+)/)?.[1];
+  const statusVersion = source.match(/__referenceMenuFastStatus[\s\S]{0,300}\bversion:\s*(['"])([^'"]+)\1/)?.[2];
+  assert.ok(metaVersion, '@version metadata missing');
+  assert.equal(statusVersion, metaVersion, 'runtime status version must match @version');
+  assert.equal(metaVersion, '1.0.5');
 });
 
 test('L1/L2 및 미테스트 경로: @ 아이콘 스케일 보정·새 채팅 미리보기·window.module 공존·가시성 타이머·캐시 정리', async () => {
@@ -4161,6 +4075,7 @@ test('L1/L2 및 미테스트 경로: @ 아이콘 스케일 보정·새 채팅 �
     },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
     MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: database,
@@ -4983,7 +4898,7 @@ test('비캐싱 읽기 전용 메뉴 아바타 요청 보류·선택/해제 시 
   assert.equal(window.testReadOnlyPending.size, 0);
 });
 
-test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 pruneSelection·ComposerMentions 줄바꿈·build-extension 강화 회귀', async () => {
+test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 pruneSelection·ComposerMentions 줄바꿈 회귀', async () => {
   const dom = createDomStub();
   const docListeners = new Map();
   dom.document.addEventListener = (type, fn) => {
@@ -5093,41 +5008,6 @@ test('beforeReferenceSelection 스페이스바 @멘션 미리보기 유지 및 p
   assert.equal(aborted, true);
   assert.equal(window.testBridge.selection, null);
   assert.equal(recreateCalls, 0);
-
-  // scripts/build-extension.mjs hardening assertions.
-  const os = require('node:os');
-  const path = require('node:path');
-  const { pathToFileURL } = require('node:url');
-  const mod = await import(pathToFileURL(require.resolve('./scripts/build-extension.mjs')).href);
-  const validSource = fs.readFileSync(require.resolve('./chatgpt-reference-menu.user.js'), 'utf8');
-  assert.equal(mod.isValidMatchPattern('https://chatgpt.com/*'), true);
-  assert.equal(mod.isValidMatchPattern('https://chatgpt.com'), false);
-  assert.equal(mod.isValidExtraMatchPattern('http://127.0.0.1:8765/*'), true);
-  assert.equal(mod.isValidExtraMatchPattern('http://localhost:3000/*'), true);
-  assert.equal(mod.isValidExtraMatchPattern('http://chatgpt.com/*'), false);
-  assert.throws(() => mod.readMetadata(validSource.replace(/\bversion:\s*'[^']+'/, '// no status version')));
-  // Unrelated version strings far outside __referenceMenuFastStatus must not satisfy status version check.
-  assert.doesNotThrow(() => mod.readMetadata(validSource.replace("// @version", "// version: '9.9.9'\n// @version")));
-    assert.throws(() => mod.readMetadata(validSource.replace(/(\/\/ @name\s+.*)/, '$1\n// @name:xx Unknown')));
-    assert.throws(() => mod.readMetadata(validSource.replace(/"ko":\s*\{/, '"ko_disabled": {')), /UI_MESSAGES is missing locale ko/);
-  assert.throws(() => mod.buildManifest(mod.readMetadata(validSource), { extraMatches: ['http://chatgpt.com/*'] }));
-  const loopbackManifest = mod.buildManifest(mod.readMetadata(validSource), { extraMatches: ['http://127.0.0.1:8765/*', 'http://localhost/*'] });
-  assert.deepEqual(loopbackManifest.content_scripts[0].matches, ['https://chatgpt.com/*', 'http://127.0.0.1:8765/*', 'http://localhost/*']);
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ref-ext-harden-'));
-  try {
-    for (const badPath of ['../escape.js', '/abs.js', 'sub\\win.js', 'manifest.json', 'reference-menu.js', 'icons/extra.png', '_locales/en/extra.json']) {
-      assert.throws(() => mod.buildExtension(path.join(tmpDir, 'out'), { extraFiles: { [badPath]: 'x' } }), `rejected path: ${badPath}`);
-    }
-    const unrelatedDir = path.join(tmpDir, 'unrelated');
-    fs.mkdirSync(unrelatedDir, { recursive: true });
-    fs.writeFileSync(path.join(unrelatedDir, 'keep.txt'), 'do not delete');
-    assert.throws(() => mod.buildExtension(unrelatedDir), /Refusing to delete unrelated non-empty directory/);
-    fs.writeFileSync(path.join(unrelatedDir, 'manifest.json'), JSON.stringify({ browser_specific_settings: { gecko: { id: 'other@addon' } } }));
-    assert.throws(() => mod.buildExtension(unrelatedDir), /Refusing to delete unrelated non-empty directory/);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
 });
 
 test('H1·M2~M5: 교차 계정 토큰 차단·프로비저널 카탈로그 정리·동시 부트스트랩 병합·무효화 경합 방어', async () => {
@@ -5261,6 +5141,7 @@ test('H2·M11·H3: 조건부/Range 헤더 우회, Fetch 헤더 교체 규칙, �
     document: { ...dom.document, querySelectorAll: s => (s.includes('data-prompt-link-href') ? [pill] : []) },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
     MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: database,
@@ -5533,6 +5414,7 @@ test('M7·M8·M12·M13·L4·L9·래핑된 멘션 CSS: 만료 카탈로그 정리
     document: { ...dom.document, head },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
     MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: database,
@@ -5713,9 +5595,10 @@ test('1.0.4: 닫힌 popover 메뉴 무시, hydrateVerifiedOwners 캐시, 동시 
   closedPopover.matches = sel => sel === '[popover]:not(:popover-open)';
   const popoverMenu = new dom.StubElement('div');
   popoverMenu.setAttribute('role', 'menu');
-  const unrelatedItem = new dom.StubElement('button', 'Organize sidebar');
-  unrelatedItem.setAttribute('role', 'menuitem');
-  popoverMenu.append(unrelatedItem);
+  const closedRefItem = new dom.StubElement('button', 'One');
+  closedRefItem.setAttribute('role', 'menuitem');
+  closedRefItem.__reactFiber$x = { key: 'AccountUserId_u~refimage_1', return: null };
+  popoverMenu.append(closedRefItem);
   closedPopover.append(popoverMenu);
   dom.document.body.append(closedPopover);
 
@@ -5723,7 +5606,6 @@ test('1.0.4: 닫힌 popover 메뉴 무시, hydrateVerifiedOwners 캐시, 동시 
   let listCalls = 0;
   let releaseListPage;
   let blobFetchCount = 0;
-  let explicitNullSignalSeen = 'unset';
   const db = mockDatabase();
   const origOpen = db.open.bind(db);
   let instrumentedDb = null;
@@ -5783,9 +5665,6 @@ test('1.0.4: 닫힌 popover 메뉴 무시, hydrateVerifiedOwners 캐시, 동시 
         }
         return new Response(JSON.stringify({ items: [testItem], next_cursor: null, thumbnail_url: null }), { headers: { 'Content-Type': 'application/json' } });
       }
-      if (url.startsWith('https://chatgpt.com/backend-api/check-signal')) {
-        explicitNullSignalSeen = true;
-      }
       return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
     },
     expose: [
@@ -5809,16 +5688,10 @@ test('1.0.4: 닫힌 popover 메뉴 무시, hydrateVerifiedOwners 캐시, 동시 
   assert.equal(window.__referenceMenuFastStatus().menuCount, 0);
   assert.equal(window.testNeedSync('file_one'), false, 'closed [popover] menus must be ignored by menusNeedSync');
 
-  // 2. blob: URLs bypass window.fetch interception cleanly and explicit { signal: null } overrides aborted Request.signal.
+  // 2. blob: URLs bypass window.fetch interception cleanly.
   const blobRes = await window.fetch('blob:https://chatgpt.com/abc-123');
   assert.equal(await blobRes.text(), 'blob-ok');
   assert.equal(blobFetchCount, 1);
-  const abortedAc = new AbortController();
-  abortedAc.abort();
-  const abortedListReq = new Request('https://chatgpt.com/backend-api/files/library/reference-images?limit=50&cursor=next-only', { signal: abortedAc.signal });
-  const sigRes = await window.fetch(abortedListReq, { signal: null });
-  assert.equal(sigRes.ok, true, 'explicit { signal: null } must override aborted Request.signal in handleCatalogList');
-  listCalls = 0;
 
   // 3. hydrateVerifiedOwners caches completed bucket and does not loop on repeated calls or GET /backend-api/* responses.
   await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' } });
@@ -5833,6 +5706,14 @@ test('1.0.4: 닫힌 popover 메뉴 무시, hydrateVerifiedOwners 캐시, 동시 
   window.testHydratedBuckets.clear();
   window.testSession.begin();
   await until(() => window.__referenceMenuFastStatus().scopeReady, 'acc-1 stored catalog did not settle');
+  // Explicit { signal: null } overrides an aborted Request.signal while { signal: undefined } preserves it (cacheAllowed === true).
+  const abortedAc = new AbortController();
+  abortedAc.abort();
+  const abortedListReq = new Request('https://chatgpt.com/backend-api/files/library/reference-images?limit=50&cursor=next-only', { signal: abortedAc.signal });
+  await assert.rejects(() => window.fetch(abortedListReq, { signal: undefined }), { name: 'AbortError' });
+  const sigRes = await window.fetch(abortedListReq, { signal: null });
+  assert.equal(sigRes.ok, true, 'explicit { signal: null } must override aborted Request.signal in handleCatalogList');
+  listCalls = 0;
   const req1 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-2' } });
   await until(() => releaseListPage, 'first bootstrap did not start');
   const req2 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-2' } });
@@ -5930,6 +5811,7 @@ test('1.0.4: pull 큐·저장 오류 정리/재연결·@멘션 DOM 재사용·re
     },
     NodeFilter: dom.NodeFilter,
     Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
     MutationObserver: class { observe() {} disconnect() {} },
     getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
     indexedDB: db,
@@ -6073,4 +5955,3074 @@ test('1.0.4: pull 큐·저장 오류 정리/재연결·@멘션 DOM 재사용·re
     window.testMenus.rowReference = origRowRef;
     window.testMenus.readOnlySnapshot = origSnap;
   }
+});
+
+test('1.0.5: 읽기 전용 만료 썸네일 릴리즈·소유자 검증 자동 페인트·탭 간 saved·readOnlySnapshot·clearUserSession·paintIcons', async () => {
+  const dom = createDomStub({ hidden: true });
+  const db = mockDatabase();
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const expiredKey = JSON.stringify([scope, 'file_expired']);
+  const itemExp = { id: 'AccountUserId_u~refimage_exp', entity_name: 'Exp', entity_type: 'asset', asset_pointer: 'sediment://file_expired', thumbnail_asset_pointer: null };
+
+  // Build a read-only menu with a provider query whose items include a malformed row stripped by cleanReference.
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  menu._rect = { top: 0, bottom: 200, left: 0, right: 200, width: 200, height: 200 };
+  const row = new dom.StubElement('div', 'Exp');
+  row.setAttribute('role', 'menuitem');
+  row._rect = { top: 10, bottom: 40, left: 0, right: 200, width: 200, height: 30 };
+  const iconSlot = new dom.StubElement('span');
+  iconSlot.setAttribute('data-leading-icon-slot', 'menu');
+  row.append(iconSlot);
+  menu.append(row);
+
+  const queryItems = [itemExp, { id: 'bad_no_pointer', entity_name: 'Broken' }];
+  const fakeQuery = {
+    queryKey: ['chatgpt-reference-images', 'acc-1', 'ck1'],
+    state: { data: queryItems, fetchStatus: 'idle', dataUpdatedAt: Date.now() },
+    options: { placeholderData: [] },
+    observers: [{}],
+  };
+  const providerFiber = {
+    memoizedProps: { cacheKey: 'ck1', onRecreate: () => true, items: [] },
+    updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [fakeQuery] }) } }]] } },
+    return: null,
+  };
+  row.__reactFiber$x = { key: itemExp.id, return: providerFiber };
+  dom.document.body.append(menu);
+
+  // Also add a mention row to test paintIcons stale cover removal when mentionIconBox returns null.
+  const mentionSection = new dom.StubElement('div');
+  mentionSection.setAttribute('data-mention-section-id', 'reference-images');
+  const mentionRow = new dom.StubElement('button');
+  mentionRow.setAttribute('data-list-navigation-item', '');
+  mentionRow.offsetWidth = 20; mentionRow.offsetHeight = 20;
+  mentionRow._rect = { left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 };
+  const mSlot = new dom.StubElement('span');
+  mSlot._rect = { left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 };
+  const mImg = new dom.StubElement('img');
+  mImg._rect = { left: 10, top: 10, right: 30, bottom: 30, width: 20, height: 20 };
+  mSlot.append(mImg);
+  mentionRow.append(mSlot, 'Exp');
+  const mFiber = { key: `reference-image:${itemExp.id}`, child: { memoizedProps: { assetPointer: 'sediment://file_valid', thumbnailAssetPointer: null }, child: null, sibling: null }, return: null };
+  mentionRow.__reactFiber$x = mFiber;
+  mentionSection.append(mentionRow);
+  dom.document.body.append(mentionSection);
+
+  let nativeExpiredFetches = 0;
+  const channels = [];
+  class FakeBroadcastChannel {
+    constructor(name) { this.name = name; this.listeners = []; channels.push(this); }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+    postMessage(data) {
+      for (const ch of channels) if (ch !== this && ch.name === this.name) for (const fn of ch.listeners) fn({ data });
+    }
+  }
+
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/',
+    localStorage: stateStorage(),
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: {
+      ...dom.document,
+      querySelectorAll: selector => {
+        if (selector.includes('[data-list-navigation-item]')) return [mentionRow];
+        if (selector.includes('data-mention-section-id')) return [mentionSection];
+        return dom.body.querySelectorAll(selector);
+      },
+    },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    indexedDB: db,
+    BroadcastChannel: FakeBroadcastChannel,
+    Blob,
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/backend-api/estuary/content?id=file_expired')) {
+        nativeExpiredFetches += 1;
+        return new Response('native-img', { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testMentions = composerMentions;',
+      'window.testStored = storedThumbnails;',
+      'window.testHover = hoverPreview;',
+      'window.testClearSession = (seq, opts) => clearUserSession(seq, opts);',
+      'window.testHydratedBuckets = hydratedOwnerBuckets;',
+      'window.testRecordOwner = (u, a, o) => recordVerifiedOwner(u, a, o);',
+      'window.testReadOnlyPending = readOnlyPending;',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails') && db.stores.has('catalogs'), 'IDB upgrade did not run');
+
+  // 1. BroadcastChannel 'saved' clears previously empty hydratedOwnerBuckets so Tab 1 discovers Tab 2's catalog,
+  //    AND readOnlySnapshot uses cleanOwner (ignoring stripped malformed raw items),
+  //    AND updateMenus triggers scheduleMenuPaint when readOnlySnapshot updates without DOM row changes.
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' } });
+  await new Promise(resolve => setImmediate(resolve));
+  window.testMenus.updateMenus();
+  const state = window.testMenus.mounted.get(menu);
+  assert.ok(state, 'read-only menu must mount');
+  assert.equal(state.lastReadOnlySnapshot?.scope, null, 'scope is null before catalog exists');
+  assert.equal(window.testHydratedBuckets.size > 0, true, 'empty bucket cached initially');
+
+  // Seed catalog + valid thumbnail in IDB (as if another tab saved them); expiredKey is added in step 2 below.
+  const validKey = JSON.stringify([scope, 'file_valid']);
+  db.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [itemExp], next_cursor: null }] });
+  db.stores.get('thumbnails').set(validKey, { key: validKey, identity: 'user-1', savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,VAL1' });
+
+  let paintScheduledCount = 0;
+  const origSchedPaint = window.testMenus.scheduleMenuPaint.bind(window.testMenus);
+  window.testMenus.scheduleMenuPaint = st => { paintScheduledCount += 1; return origSchedPaint(st); };
+  // Peer tab broadcasts 'saved'.
+  const peerChannel = new FakeBroadcastChannel('reference-menu-fast-v1');
+  peerChannel.postMessage({ type: 'saved', scope });
+  await until(() => { window.testMenus.updateMenus(); return state.lastReadOnlySnapshot?.scope === scope; },
+    'BroadcastChannel saved + cleanOwner must resolve readOnlySnapshot scope');
+  assert.ok(paintScheduledCount >= 1, 'updateMenus must scheduleMenuPaint when readOnlySnapshot updates with synced=false');
+
+  // 2. StoredThumbnails.indexScope(getAllKeys) hits expired key -> handleMenuImage parks native request ->
+  //    paintVisible -> storedThumbnails.load rejects expired record AND releases parked native request!
+  await until(() => !state.paintScheduled, 'scheduled paint from step 1 did not flush');
+  await new Promise(resolve => setImmediate(resolve));
+  db.stores.get('thumbnails').set(expiredKey, { key: expiredKey, identity: 'user-1', savedAt: 1, accessedAt: 1, dataUrl: 'data:image/webp;base64,EXP1' });
+  window.testStored.indexedScopes.delete(scope);
+  window.testStored.misses.delete(expiredKey);
+  await window.testStored.indexScope(scope);
+  assert.equal(window.testStored.knownKeys.has(expiredKey), true, 'getAllKeys populates key before record validation');
+  const heldFetch = window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_expired');
+  await until(() => window.testReadOnlyPending.size === 1, 'read-only request should be held');
+  window.testMenus.paintVisible(state);
+  const resolved = await heldFetch;
+  assert.equal(await resolved.text(), 'native-img', 'rejected expired thumbnail must release held read-only native request');
+  assert.equal(nativeExpiredFetches, 1);
+
+  // 3. ComposerMentions.paintIcons removes stale cover when mentionIconBox returns null after invalidation.
+  window.testMentions.paintIcons();
+  await until(() => mentionRow.children.some(c => c.dataset?.refFastMentionIcon !== undefined), 'mention cover not painted');
+  // Invalidate by changing referenceId AND removing the inner icon so mentionIconBox returns null.
+  mFiber.key = 'reference-image:AccountUserId_u~refimage_other';
+  mSlot.remove();
+  window.testMentions.paintIcons();
+  assert.equal(mentionRow.children.some(c => c.dataset?.refFastMentionIcon !== undefined), false,
+    'stale mention cover must be removed even when mentionIconBox returns null');
+
+  // 4. clearUserSession in read-only mode (activeScope === null) closes hoverPreview, clears memory Blob URLs, and removes menu thumbnails.
+  window.testMenus.paint(row, { key: validKey, dataUrl: 'data:image/webp;base64,VAL1' }, { readOnly: true });
+  window.testHover.cache.memory.put('k-ro', new Blob(['img'], { type: 'image/webp' }), Date.now());
+  window.testHover.open('k-ro', itemExp, { row, state, container: menu, scope, account: 'acc-1', identity: 'user-1', stored: 'blob:ro' });
+  assert.equal(dom.body.querySelectorAll('[data-ref-fast-thumbnail]').length, 1);
+  assert.equal(dom.body.querySelectorAll('[data-ref-fast-icon]').length, 1);
+  window.testClearSession(100, { clearIdentity: true });
+  assert.equal(window.testHover.target, null, 'clearUserSession must close hoverPreview in read-only mode');
+  assert.equal(window.testHover.cache.entries.size, 0, 'clearUserSession must clear hoverPreview memory cache in read-only mode');
+  assert.equal(dom.body.querySelectorAll('[data-ref-fast-thumbnail]').length, 0, 'clearUserSession must remove painted thumbnails');
+  assert.equal(dom.body.querySelectorAll('[data-ref-fast-icon]').length, 0, 'clearUserSession must clear data-ref-fast-icon on slots');
+  assert.equal(state.readOnlyRefs.size, 0, 'clearUserSession must clear state.readOnlyRefs');
+});
+
+test('1.0.5: 변이 직후 캐시 무효화·IDB 부활 차단·handleIdentity 병렬 GET·detachedDownload·menusNeedSync·handleCatalogList 재검증', async () => {
+  // 1. detachedDownload passes signal: null so aborted Request.signal is actually detached.
+  let seenAborted = null;
+  const abortedAc = new AbortController();
+  abortedAc.abort();
+  const abortedReq = new Request('https://chatgpt.com/backend-api/estuary/content?id=file_x', { signal: abortedAc.signal });
+  const perform = detachedDownload((input, init) => {
+    seenAborted = new Request(input, init).signal.aborted;
+    return Promise.resolve(new Response('ok'));
+  }, abortedReq, {});
+  await perform();
+  assert.equal(seenAborted, false, 'detachedDownload must pass signal: null to detach Request.signal');
+
+  // 2. Post-mutation refetch immediately misses stale cache, concurrent dropCatalogScope blocks IDB resurrection,
+  //    handleIdentity restores requestContext after higher-sequence parallel GET, and menusNeedSync catches dirty/disconnected menus.
+  const dom = createDomStub();
+  let releaseCatalogGetAll;
+  let holdCatalogGetAll = false;
+  const db = mockDatabase({
+    commit: async (name, mode) => {
+      if (holdCatalogGetAll && name === 'catalogs' && mode === 'readonly') {
+        holdCatalogGetAll = false;
+        await new Promise(resolve => { releaseCatalogGetAll = resolve; });
+      }
+    },
+  });
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const itemV1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'V1', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const itemV2 = { id: 'AccountUserId_u~refimage_2', entity_name: 'V2', entity_type: 'asset', asset_pointer: 'sediment://file_2', thumbnail_asset_pointer: null };
+
+  let currentServerItems = [itemV1];
+  let currentMeUser = 'user-1';
+  let releaseMeUser2;
+  let holdMeUser2 = false;
+
+  let releaseBootstrapPage;
+  let holdBootstrapPage = false;
+
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-105',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...dom.document, querySelectorAll: selector => dom.body.querySelectorAll(selector) },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    indexedDB: db,
+    localStorage: stateStorage(),
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      if (url.endsWith('/backend-api/me')) {
+        if (holdMeUser2) {
+          holdMeUser2 = false;
+          await new Promise(resolve => { releaseMeUser2 = resolve; });
+        }
+        return new Response(JSON.stringify({ id: currentMeUser }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        if (method === 'DELETE') {
+          currentServerItems = [itemV2];
+          return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (holdBootstrapPage) {
+          holdBootstrapPage = false;
+          await new Promise(resolve => { releaseBootstrapPage = resolve; });
+        }
+        return new Response(JSON.stringify({ items: currentServerItems, next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testCatalog = catalogController;',
+      'window.testSession = cacheSession;',
+      'window.testMenus = menuController;',
+      'window.testNeedSync = file => menusNeedSync(file);',
+      'window.testDrop = s => dropCatalogScope(s, { local: false });',
+      'window.testReqCtx = () => requestContext;',
+    ],
+  });
+  await until(() => db.stores.has('catalogs'), 'IDB upgrade did not create catalogs');
+  db.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [itemV1], next_cursor: null }] });
+
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-u1', 'ChatGPT-Account-ID': 'acc-1' } });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'initial catalog did not activate');
+
+  // 2a. Post-mutation refetch must NOT serve stale V1 catalog.
+  await window.fetch('https://chatgpt.com/backend-api/files/library/reference-images/AccountUserId_u~refimage_1', {
+    method: 'DELETE',
+    headers: { Authorization: 'Bearer tok-u1', 'ChatGPT-Account-ID': 'acc-1' },
+  });
+  const afterDelete = await window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', {
+    headers: { Authorization: 'Bearer tok-u1', 'ChatGPT-Account-ID': 'acc-1' },
+  }).then(r => r.json());
+  assert.deepEqual(afterDelete.items.map(i => i.id), [itemV2.id], 'post-mutation refetch must not serve pre-mutation cached catalog');
+
+  // 2b. Concurrent dropCatalogScope during loadCatalog and cachedForAccount must NOT resurrect invalidated record in memory.
+  await until(() => db.stores.get('catalogs').has(scope), 'V2 catalog did not persist');
+  window.testCatalog.records.delete(scope);
+  const staleInvPromise = window.testCatalog.loadCatalog(scope, false);
+  window.testDrop(scope);
+  const loadedAfterDrop = await staleInvPromise;
+  assert.equal(loadedAfterDrop, null, 'loadCatalog invalidated mid-read must return null');
+  assert.equal(window.testCatalog.records.has(scope), false, 'invalidated catalog must not be resurrected into records');
+
+  // Re-seed IDB and verify cachedForAccount also refuses to resurrect a record invalidated while getAll() is in flight.
+  db.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [itemV2], next_cursor: null }] });
+  holdCatalogGetAll = true;
+  const cachedAccPromise = window.testCatalog.cachedForAccount('acc-1', 'user-1');
+  await until(() => releaseCatalogGetAll, 'cachedForAccount getAll did not pause');
+  window.testDrop(scope);
+  releaseCatalogGetAll();
+  const cachedAfterDrop = await cachedAccPromise;
+  assert.equal(cachedAfterDrop, null, 'cachedForAccount invalidated mid-getAll must return null');
+  assert.equal(window.testCatalog.records.has(scope), false, 'cachedForAccount must not resurrect invalidated catalog into records');
+
+  // 2c. handleIdentity user switch with a higher-sequence parallel GET resolving first must keep requestContext non-null.
+  currentMeUser = 'user-2';
+  holdMeUser2 = true;
+  const meU2 = window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-u2', 'ChatGPT-Account-ID': 'acc-2' } });
+  await until(() => releaseMeUser2, 'user-2 /me did not start');
+  // Higher-sequence parallel GET resolves BEFORE /me.
+  await window.fetch('https://chatgpt.com/backend-api/models', { headers: { Authorization: 'Bearer tok-u2', 'ChatGPT-Account-ID': 'acc-2' } });
+  releaseMeUser2();
+  await meU2;
+  assert.ok(window.testReqCtx(), 'user switch must retain valid requestContext even when parallel GET resolved first');
+  assert.equal(window.testReqCtx().headers.get('Authorization'), 'Bearer tok-u2');
+
+  // 2d. handleCatalogList does NOT strand activeScope if cacheSession stops while awaiting pendingBootstrap.
+  holdBootstrapPage = true;
+  window.testSession.begin();
+  const r1 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-u2', 'ChatGPT-Account-ID': 'acc-2' } });
+  await until(() => releaseBootstrapPage, 'bootstrap did not pause');
+  const r2 = window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-u2', 'ChatGPT-Account-ID': 'acc-2' } });
+  window.testSession.stop();
+  releaseBootstrapPage();
+  await Promise.all([r1, r2]);
+  assert.equal(window.__referenceMenuFastStatus().scopeReady, false, 'stopping cacheSession mid-bootstrap must not strand activeScope');
+
+  // 2e. menusNeedSync detects dirtyIds/dirtyNames/dirtyRows and disconnected-menu + newly-opened-menu transitions.
+  const menu1 = new dom.StubElement('div');
+  menu1.setAttribute('role', 'menu');
+  const menu1State = { menu: menu1, status: new dom.StubElement('div'), lastItemCount: 1, rows: [], dirtyIds: new Set(['id1']), dirtyNames: new Set(), dirtyRows: new Set() };
+  const row1 = new dom.StubElement('div', 'A');
+  row1.setAttribute('role', 'menuitem');
+  menu1.append(row1);
+  dom.document.body.append(menu1);
+  window.testMenus.mounted.set(menu1, menu1State);
+  assert.equal(window.testNeedSync('file_1'), true, 'menusNeedSync must return true when dirtyIds is non-empty');
+  menu1State.dirtyIds.clear();
+  assert.equal(window.testNeedSync('file_1'), false);
+  // Disconnect menu1 (still in mountedMenus) and append a new connected menu2.
+  menu1.remove();
+  const menu2 = new dom.StubElement('div');
+  menu2.setAttribute('role', 'menu');
+  dom.document.body.append(menu2);
+  assert.equal(window.testNeedSync('file_1'), true, 'menusNeedSync must detect new connected menu while old menu is disconnected');
+  window.testMenus.mounted.delete(menu1);
+});
+
+test('1.0.5: Storage/ThumbnailLoader/PreviewLoader/PersistentPreviewCache/CatalogSession/ChatGPTBridge 경합 회귀', async () => {
+  // 1. PreviewLoader.request with mismatched scope does NOT leak into inventory;
+  //    PreviewLoader.ensure does NOT overwrite deleted entry back to 'ready'.
+  let releaseFirstCommit, releaseSecondLoad, delLoads = 0, holdFirstCommit = true;
+  const pQueue = new DownloadQueue(4, 2);
+  const pH = previewLoaderHarness({
+    queue: pQueue,
+    commit: async (store, mode) => {
+      if (holdFirstCommit && store === 'previews' && mode === 'readwrite') {
+        holdFirstCommit = false;
+        await new Promise(resolve => { releaseFirstCommit = resolve; });
+      }
+    },
+    load: async () => {
+      delLoads += 1;
+      if (delLoads === 2) await new Promise(resolve => { releaseSecondLoad = resolve; });
+      return new Response(new Blob(['img'], { type: 'image/png' }), { headers: { 'content-type': 'image/png' } });
+    },
+  });
+  await assert.rejects(() => pH.loader.request(ref('wrong'), { scope: 'other-scope' }), { name: 'AbortError' });
+  assert.equal(pH.loader.inventory.items.size, 0, 'mismatched scope request must not orphan entry in inventory');
+
+  const itemDel = ref('del_race');
+  const kDel = JSON.stringify(['scope-a', itemDel.id, itemDel.asset_pointer, itemDel.thumbnail_asset_pointer]);
+  // Request triggers ensure -> store -> persist -> storage.put suspended mid-commit before onReady / inventory.mark.
+  const reqP = pH.loader.request(itemDel, pH.transport);
+  await reqP;
+  await until(() => releaseFirstCommit, 'first preview commit did not suspend');
+  assert.equal(pH.loader.inventory.items.get(itemDel.id)?.status, 'pending');
+  // Delete kDel mid-commit: increments removals and queues storage.delete behind storage.put.
+  pH.cache.delete(kDel);
+  releaseFirstCommit();
+  // removals guard must prevent marking 'ready' after first commit and must re-queue (triggering 2nd load).
+  await until(() => releaseSecondLoad, 'delete-during-commit must re-queue preview for a second load');
+  assert.equal(delLoads, 2);
+  assert.equal(pH.loader.inventory.items.get(itemDel.id)?.status, 'pending', 'delete-during-commit must not mark inventory ready');
+  releaseSecondLoad();
+  await until(() => pH.loader.inventory.items.get(itemDel.id)?.status === 'ready' && pH.loader.tasks.size === 0, 're-queued preview did not finish');
+  assert.equal(pH.database.stores.get('previews').has(kDel), true, 're-queued preview must persist to disk');
+  pH.loader.reset();
+  pH.cache.clear();
+
+  // 2. PersistentPreviewCache.get swallows IDB AbortError when caller signal is NOT aborted;
+  //    PersistentPreviewCache.pruneNow does NOT revoke concurrently prepared/remembered memory URL.
+  let throwIdbAbort = true;
+  const fakeStorage = {
+    async get() { if (throwIdbAbort) throw new DOMException('Transaction aborted', 'AbortError'); return null; },
+    async put() {},
+    async delete() {},
+    request: (_store, _mode, action) => {
+      let finishTx;
+      const p = new Promise(resolve => { finishTx = resolve; });
+      const table = {
+        getAll: () => {
+          const req = { result: [{ key: JSON.stringify(['s', 'id1', 'sediment://f1', null]), scope: 's', savedAt: 1, accessedAt: 1, blob: new Blob(['old'], { type: 'image/webp' }) }], onsuccess: null };
+          queueMicrotask(() => { req.onsuccess?.(); finishTx(); });
+          return req;
+        },
+        delete() {},
+      };
+      action(table);
+      return p;
+    },
+  };
+  const revoked = [];
+  let urlSeq = 0;
+  const pCache = new PersistentPreviewCache(fakeStorage, {
+    scope: () => 's',
+    urls: {
+      createObjectURL: () => `blob:u-${++urlSeq}`,
+      revokeObjectURL: url => revoked.push(url),
+    },
+    resize: async blob => ({ blob, width: 10, height: 10 }),
+  });
+  const unAborted = new AbortController();
+  const miss = await pCache.get(JSON.stringify(['s', 'id1', 'sediment://f1', null]), unAborted.signal);
+  assert.equal(miss, null, 'IDB AbortError with non-aborted signal must return null instead of rethrowing');
+  const keyFresh = JSON.stringify(['s', 'id1', 'sediment://f1', null]);
+  const pruneP = pCache.pruneNow();
+  // Concurrently put a fresh blob for keyFresh while pruneNow's transaction is running.
+  const freshUrl = await pCache.put(keyFresh, new Blob(['fresh'], { type: 'image/webp' }), Date.now());
+  await pruneP;
+  assert.equal(freshUrl, 'blob:u-1', 'PersistentPreviewCache must use injected urls.createObjectURL');
+  assert.equal(revoked.includes(freshUrl), false, 'pruneNow must not revoke URL from concurrent fresher put()');
+  assert.equal(pCache.memory.get(keyFresh), freshUrl);
+  pCache.clear();
+  assert.equal(revoked.includes(freshUrl), true, 'clear() must revoke URL through injected urls.revokeObjectURL');
+
+  // 3. CatalogSession.page rejects unknown cursor after complete === true.
+  const cSession = new CatalogSession({
+    owner: 'AccountUserId_u',
+    request: async () => new Response(JSON.stringify({ items: [{ id: 'AccountUserId_u~ref_1', entity_name: 'One', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null }], next_cursor: null })),
+    onPage: () => {},
+    onComplete: () => {},
+  });
+  await cSession.start();
+  assert.equal(cSession.complete, true);
+  await assert.rejects(() => cSession.page('stale-cursor-from-old-session'), /already completed/);
+
+  // 4. Storage transaction.onerror reads event.target.error (QuotaExceededError when transaction.error is null),
+  //    concurrent write failures preserve lastWriteErrorDb across db1 close + connection error,
+  //    quota error stays permanent even if followed by db1 error, and backgroundQueued includes previewLoader.pendingQueue.
+  const db = mockDatabase();
+  let failQuotaViaEvent = false;
+  const origOpen = db.open.bind(db);
+  let wrappedDb = null;
+  db.open = (name, version) => {
+    const req = origOpen(name, version);
+    if (req.result && req.result !== wrappedDb) {
+      wrappedDb = req.result;
+      const origTx = wrappedDb.transaction.bind(wrappedDb);
+      wrappedDb.transaction = (storeName, mode) => {
+        const tx = origTx(storeName, mode);
+        if (failQuotaViaEvent && storeName === 'thumbnails' && mode === 'readwrite') {
+          failQuotaViaEvent = false;
+          const origStore = tx.objectStore.bind(tx);
+          tx.objectStore = s => {
+            const st = origStore(s);
+            st.put = () => {
+              queueMicrotask(() => {
+                tx.error = null; // Spec: transaction.error is null during bubbling request onerror!
+                tx.onerror?.({ target: { error: new DOMException('Quota exceeded', 'QuotaExceededError') } });
+              });
+              return {};
+            };
+            return st;
+          };
+        }
+        return tx;
+      };
+    }
+    return req;
+  };
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-105-storage',
+    indexedDB: db,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [{ id: 'AccountUserId_u~ref_s1', entity_name: 'S1', entity_type: 'asset', asset_pointer: 'sediment://file_s1', thumbnail_asset_pointer: null }], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testStorage = storage;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testPreview = previewLoader;',
+      'window.testSession = cacheSession;',
+      'window.testBridge = nativeBridge;',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails'), 'IDB upgrade did not run');
+  failQuotaViaEvent = true;
+  let caughtErr = null;
+  try { await window.testStorage.put('thumbnails', { key: 'k', dataUrl: 'data:image/webp;base64,AA==' }); }
+  catch (err) { caughtErr = err; }
+  assert.equal(caughtErr?.name, 'QuotaExceededError', 'transaction.onerror must surface event.target.error');
+  assert.equal(caughtErr?.cacheStorageDb, undefined, 'QuotaExceededError must not attach cacheStorageDb');
+
+  // Concurrent write failure ordering: db1-bound error followed by connection error must preserve lastWriteErrorDb = db1.
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-s' } });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+  const scopeS = JSON.stringify(['AccountUserId_u', 'acc-s']);
+  const failDb = {};
+  window.testStorage.closedDbs.add(failDb);
+  window.testLoader.queueThumbnail(scopeS, 'file_c1', () => {
+    throw Object.assign(new Error('abort before close'), { cacheStorageFailure: true, cacheConnectionFailure: false, cacheStorageDb: failDb });
+  });
+  await until(() => window.__referenceMenuFastStatus().cacheStorageFailed && window.testLoader.tasks.size === 0);
+  assert.equal(window.testLoader.lastWriteErrorDb, failDb);
+  window.testLoader.queueThumbnail(scopeS, 'file_c2', () => {
+    throw Object.assign(new Error('abort after close'), { cacheStorageFailure: true, cacheConnectionFailure: true, cacheStorageDb: failDb });
+  });
+  await until(() => window.testLoader.tasks.size === 0);
+  assert.equal(window.testLoader.lastWriteErrorDb, failDb, 'subsequent connection failure must not wipe lastWriteErrorDb');
+  window.testStorage.onReconnect();
+  assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, false, 'reconnect must recover after db1-bound + connection failures');
+
+  // backgroundQueued includes previewLoader.pendingQueue.size.
+  window.testPreview.pendingQueue.set('fake-preview-key', {});
+  assert.ok(window.__referenceMenuFastStatus().backgroundQueued >= 1, 'backgroundQueued must include previewLoader.pendingQueue.size');
+  window.testPreview.pendingQueue.clear();
+});
+
+test('1.0.5 상태 머신: 동시 serveStoredCatalog·activeTransport 유지·좀비 cacheSession·dropCatalogScope·onOwner·크로스탭·쿠키 /me·collectedPageCounts', async () => {
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const item2 = { id: 'AccountUserId_u~refimage_2', entity_name: 'Two', entity_type: 'asset', asset_pointer: 'sediment://file_2', thumbnail_asset_pointer: null };
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+
+  // 1. Concurrent serveStoredCatalog on cold chat: both requests hit disk cache (0 live fetches),
+  //    collectedPages reflects cached page count, and activeTransport is preserved across reopens so token rotation updates it.
+  let holdCatalogRead = false, releaseCatalogRead;
+  const db1 = mockDatabase({
+    commit: async (name, mode) => {
+      if (holdCatalogRead && name === 'catalogs' && mode === 'readonly') {
+        holdCatalogRead = false;
+        await new Promise(resolve => { releaseCatalogRead = resolve; });
+      }
+    },
+  });
+  let serverListCalls = 0;
+  let serverVerifyAuths = [];
+  const channels = [];
+  class FakeBroadcastChannel {
+    constructor(name) { this.name = name; this.listeners = []; channels.push(this); }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+    postMessage(data) {
+      for (const ch of channels) if (ch !== this && ch.name === this.name) for (const fn of ch.listeners) fn({ data });
+    }
+  }
+  let listMode = 'ok';
+  const r1 = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-sm-1',
+    innerHeight: 800,
+    innerWidth: 1200,
+    indexedDB: db1,
+    localStorage: stateStorage(),
+    BroadcastChannel: FakeBroadcastChannel,
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/thumbnail_url')) {
+        serverVerifyAuths.push(headers.get('Authorization'));
+        return new Response(JSON.stringify({ thumbnail_url: 'https://chatgpt.com/backend-api/estuary/content?id=file_1' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        serverListCalls += 1;
+        if (listMode === '500') return new Response('err', { status: 500 });
+        return new Response(JSON.stringify({ items: [item1, item2], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testCatalog = catalogController;',
+      'window.testSession = cacheSession;',
+      'window.testPreview = previewLoader;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testTransport = () => activeTransport;',
+      'window.testScope = () => activeScope;',
+      'window.testDrop = (s, opts) => dropCatalogScope(s, opts);',
+      'window.testHydrate = (id, acc) => hydrateVerifiedOwners(id, acc);',
+      'window.testHydratedBuckets = hydratedOwnerBuckets;',
+      'window.testVerifiedOwners = verifiedOwners;',
+      'window.testSyncTrust = req => syncRequestIdentityTrusted(req);',
+      'window.testInvalidateAcc = acc => invalidateAccountCatalogs(acc);',
+    ],
+  });
+  await until(() => db1.stores.has('catalogs'), 'db1 upgrade failed');
+  db1.stores.get('catalogs').set(scope, {
+    key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false,
+    pages: [{ items: [item1], next_cursor: 'c2' }, { items: [item2], next_cursor: null }],
+  });
+  await r1.window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-v1', 'ChatGPT-Account-ID': 'acc-1' } });
+  r1.window.testSession.begin();
+  // Fire a second concurrent LIST_PATH while first serveStoredCatalog is in-flight.
+  const [resA, resB] = await Promise.all([
+    r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-v1', 'ChatGPT-Account-ID': 'acc-1' } }),
+    r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-v1', 'ChatGPT-Account-ID': 'acc-1' } }),
+  ]);
+  assert.equal(serverListCalls, 0, 'concurrent serveStoredCatalog must serve disk cache with 0 server calls');
+  assert.equal((await resA.json()).items.length, 2);
+  assert.equal((await resB.json()).items.length, 2);
+  assert.equal(r1.window.__referenceMenuFastStatus().collectedPages, 2, 'collectedPageCounts must reflect cached page count');
+
+  // Reopening list must keep the SAME activeTransport instance so token rotation updates background callers.
+  const firstTransport = r1.window.testTransport();
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-v1', 'ChatGPT-Account-ID': 'acc-1' } });
+  assert.equal(r1.window.testTransport(), firstTransport, 'same activeScope must reuse activeTransport instance');
+  await r1.window.fetch('https://chatgpt.com/backend-api/models', { headers: { Authorization: 'Bearer tok-v2', 'ChatGPT-Account-ID': 'acc-1' } });
+  await firstTransport.api.verify(item1.id);
+  assert.equal(serverVerifyAuths.at(-1), 'Bearer tok-v2', 'reused transport must receive rotated token');
+
+  // 2. Cookie-only /me must preserve existing identityAuth and reject foreign bearer tokens via contextAuth.
+  await r1.window.fetch('https://chatgpt.com/backend-api/me');
+  assert.equal(r1.window.testSyncTrust({ headers: new Headers({ Authorization: 'Bearer foreign-token' }) }), false,
+    'foreign bearer token must be rejected even after cookie-only /me');
+  assert.equal(r1.window.testSyncTrust({ headers: new Headers({ Authorization: 'Bearer tok-v2' }) }), true);
+
+  // 3. dropCatalogScope(activeScope, { local: true }) symmetrically resets previewLoader.paused, referencesById, and marks needsPublish.
+  r1.window.testPreview.paused = new Error('stale pause');
+  r1.window.testDrop(scope, { local: true });
+  assert.equal(r1.window.testPreview.paused, null, 'dropCatalogScope(local) must clear previewLoader.paused');
+  assert.equal(r1.window.__referenceMenuFastStatus().catalogItems, 0, 'dropCatalogScope(local) must clear referenceIndex');
+  assert.equal(r1.window.testCatalog.needsPublish, true, 'dropCatalogScope must set needsPublish so next refreshIfDue publishes');
+
+  // 4. BroadcastChannel 'saved' clears in-memory catalogs record and invalidates in-flight empty hydrateVerifiedOwners
+  //    so the post-saved hydration discovers the new owner instead of reusing the stale empty promise.
+  const scopeNewOwner = JSON.stringify(['AccountUserId_newtab', 'acc-1']);
+  const itemNewOwner = { id: 'AccountUserId_newtab~refimage_9', entity_name: 'New', entity_type: 'asset', asset_pointer: 'sediment://file_9', thumbnail_asset_pointer: null };
+  db1.stores.get('catalogs').delete(scope);
+  r1.window.testCatalog.records.set(scope, { key: scope, savedAt: 1000, identity: 'user-1', provisional: false, pages: [{ items: [item1], next_cursor: null }] });
+  holdCatalogRead = true;
+  const emptyHydrate = r1.window.testHydrate('user-1', 'acc-1');
+  await until(() => releaseCatalogRead, 'hydrate getAll did not pause');
+  // Another tab saves a catalog for AccountUserId_newtab and broadcasts 'saved'.
+  db1.stores.get('catalogs').set(scopeNewOwner, { key: scopeNewOwner, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [itemNewOwner], next_cursor: null }] });
+  const peer = new FakeBroadcastChannel('reference-menu-fast-v1');
+  peer.postMessage({ type: 'saved', scope });
+  assert.equal(r1.window.testCatalog.records.has(scope), false, 'BroadcastChannel saved must clear stale in-memory catalog record');
+  releaseCatalogRead();
+  assert.equal(await emptyHydrate, false, 'stale in-flight hydrate must return false');
+  await until(() => r1.window.testVerifiedOwners.get(JSON.stringify(['user-1', 'acc-1']))?.has('AccountUserId_newtab'),
+    'saved broadcast must start fresh hydration and discover newly saved owner instead of reusing stale empty promise');
+  db1.stores.get('catalogs').delete(scopeNewOwner);
+
+  // 5. Zombie cacheSession recovery: if running===true && activeScope===null after bootstrap 500, refreshOnOpen recovers.
+  db1.stores.get('catalogs').delete(scope);
+  listMode = '500';
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: { Authorization: 'Bearer tok-v2', 'ChatGPT-Account-ID': 'acc-1' } });
+  assert.equal(r1.window.testScope(), null);
+  assert.equal(r1.window.testSession.running, true);
+  listMode = 'ok';
+  r1.window.testCatalog.refreshOnOpen();
+  await until(() => r1.window.testScope() === scope, 'refreshOnOpen must recover zombie running=true && activeScope=null state');
+
+  // 6. invalidateAccountCatalogs does NOT delete a catalog saved AFTER invalidateAccountCatalogs started (e.g., >500ms timeout race).
+  const futureScope = JSON.stringify(['AccountUserId_future', 'acc-1']);
+  db1.stores.get('catalogs').set(futureScope, {
+    key: futureScope, savedAt: Date.now() + 60_000, identity: 'user-1', provisional: false, pages: [{ items: [item1], next_cursor: null }],
+  });
+  await r1.window.testInvalidateAcc('acc-1');
+  assert.equal(db1.stores.get('catalogs').has(futureScope), true, 'invalidateAccountCatalogs must not delete catalog saved after startedAt');
+
+  // 7. onOwner provisional promotion bumps invalidations on oldScope and catalogEpoch, preventing stale serveStoredCatalog rollback.
+  const provScope = JSON.stringify(['user-1', 'acc-1']);
+  db1.stores.get('catalogs').set(provScope, { key: provScope, savedAt: Date.now(), identity: 'user-1', provisional: true, pages: [{ items: [], next_cursor: null }] });
+  let releasePage2;
+  const provApi = {
+    list: async cursor => {
+      if (cursor === 'p2') {
+        await new Promise(resolve => { releasePage2 = resolve; });
+        return new Response(JSON.stringify({ items: [item1], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ items: [], next_cursor: 'p2' }), { headers: { 'Content-Type': 'application/json' } });
+    },
+  };
+  r1.window.testSession.stop();
+  r1.window.testSession.begin();
+  await until(() => r1.window.testScope() === provScope || r1.window.testScope() === scope);
+  const beforeInv = r1.window.testCatalog.invalidations.get(provScope) || 0;
+  const sess = r1.window.testCatalog.startCatalogSession({ scope: provScope, api: provApi, identity: 'user-1', provisional: true }, { items: [], next_cursor: 'p2' }, { provisional: true });
+  await until(() => releasePage2, 'provisional page 2 did not pause');
+  releasePage2();
+  await sess.done;
+  assert.ok((r1.window.testCatalog.invalidations.get(provScope) || 0) > beforeInv, 'onOwner must bump invalidations on oldScope');
+});
+
+test('1.0.5 상태 머신: 재연결 후 최종 시도 cacheReconnected·readScope 재시도·unavailable 에러 정리·StoredThumbnails/PersistentPreviewCache 세대 격리', async () => {
+  // 1. PersistentPreviewCache.delete across clear() must not let older generation delete clear newer generation's invalidated entry.
+  let releaseDel1, releaseDel2, delCalls = 0;
+  const fakeStor = {
+    async delete() {
+      delCalls += 1;
+      if (delCalls === 1) await new Promise(resolve => { releaseDel1 = resolve; });
+      else if (delCalls === 2) await new Promise(resolve => { releaseDel2 = resolve; });
+    },
+    async get() { return null; },
+    async put() {},
+    request: async () => [],
+  };
+  const pCache = new PersistentPreviewCache(fakeStor, { scope: () => 's', identity: () => 'u' });
+  pCache.delete('k1');
+  await until(() => releaseDel1, 'first delete did not start');
+  pCache.clear();
+  pCache.delete('k1');
+  assert.equal(pCache.invalidated.has('k1'), true);
+  releaseDel1();
+  await until(() => releaseDel2, 'second delete did not start');
+  assert.equal(pCache.invalidated.has('k1'), true, 'older generation delete completion must not remove newer generation invalidated key');
+  releaseDel2();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pCache.invalidated.has('k1'), false, 'second delete completion must clear invalidated key');
+
+  // 2. PreviewLoader.ensure & ThumbnailLoader.startTask recover from cacheReconnected on the 3rd (final) attempt without pausing;
+  //    ThumbnailCache.readScope retries on reconnected db2 when db1 rejects after onReconnect;
+  //    Storage.connect reconnect clears stale 'unavailable' errors;
+  //    StoredThumbnails.load & indexScope respect generation / deleteScope isolation.
+  const dom = createDomStub();
+  const origCreateEl = dom.document.createElement;
+  dom.document.createElement = tag => {
+    const el = origCreateEl(tag);
+    if (tag === 'canvas') {
+      el.getContext = () => ({ drawImage() {} });
+      el.toDataURL = () => 'data:image/webp;base64,OK1234';
+    }
+    return el;
+  };
+  let failOpen = false;
+  const db = mockDatabase();
+  const origOpen = db.open.bind(db);
+  db.open = (name, version) => {
+    if (failOpen) {
+      const req = { error: new DOMException('Blocked', 'UnknownError') };
+      queueMicrotask(() => req.onerror?.());
+      return req;
+    }
+    return origOpen(name, version);
+  };
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-sm-2',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...dom.document, querySelectorAll: s => dom.body.querySelectorAll(s) },
+    indexedDB: db,
+    localStorage: stateStorage(),
+    Blob,
+    createImageBitmap: async () => ({ width: 48, height: 48, close() {} }),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [{ id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null }], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(new Blob(['img'], { type: 'image/png' }), { status: 200, headers: { 'content-type': 'image/png' } });
+    },
+    expose: [
+      'window.testStorage = storage;',
+      'window.testThumbCache = thumbnailCache;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testPreview = previewLoader;',
+      'window.testStored = storedThumbnails;',
+      'window.testSession = cacheSession;',
+      'window.testClearSession = seq => clearUserSession(seq, { clearIdentity: false });',
+      'window.testSetUser = u => { userId = u; };',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails'), 'db upgrade failed');
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-1' } });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+
+  // 2a. Stale 'unavailable' error is cleared on reconnect.
+  const oldDb = window.testStorage.db;
+  window.testStorage.disconnect(oldDb);
+  failOpen = true;
+  await assert.rejects(() => window.testStorage.get('catalogs', 'missing'));
+  assert.equal(window.testStorage.lastError?.reason, 'unavailable');
+  failOpen = false;
+  await window.testStorage.connect(true);
+  assert.equal(window.testStorage.lastError, null, 'reconnect must clear stale unavailable errors from storage.errors');
+
+  // 2b. ThumbnailCache.readScope retries on reconnected db2 when stale db1 rejects after onReconnect.
+  const thumbKey = JSON.stringify([scope, 'file_reconn']);
+  db.stores.get('thumbnails').set(thumbKey, { key: thumbKey, identity: 'user-1', savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,RECONN' });
+  const origReq = window.testStorage.request.bind(window.testStorage);
+  let failReadOnce = true;
+  window.testStorage.request = (store, mode, action, retry) => {
+    if (failReadOnce && store === 'thumbnails' && mode === 'readonly') {
+      failReadOnce = false;
+      const err = new DOMException('Aborted', 'AbortError');
+      err.cacheConnectionFailure = true;
+      err.cacheReconnected = true;
+      err.cacheStorageDb = {};
+      return Promise.reject(err);
+    }
+    return origReq(store, mode, action, retry);
+  };
+  await window.testThumbCache.readScope(scope);
+  assert.ok(window.testThumbCache.memory.has(thumbKey), 'readScope must retry on already-reconnected DB and populate memory');
+
+  // 2c. Final-attempt (3rd attempt) cacheReconnected in ThumbnailLoader.startTask recovers without permanently pausing.
+  let dlCalls = 0;
+  let putFailsOnce = true;
+  const origPut = window.testStorage.put.bind(window.testStorage);
+  window.testStorage.put = (store, value) => {
+    if (putFailsOnce && store === 'thumbnails' && value.key === JSON.stringify([scope, 'file_final'])) {
+      putFailsOnce = false;
+      const err = new DOMException('Aborted', 'AbortError');
+      err.cacheConnectionFailure = true;
+      err.cacheReconnected = true;
+      err.cacheStorageDb = {};
+      return Promise.reject(err);
+    }
+    return origPut(store, value);
+  };
+  window.testLoader.queueThumbnail(scope, 'file_final', async () => {
+    dlCalls += 1;
+    if (dlCalls <= 2) return new Response('err', { status: 503 });
+    return new Response(new Blob(['img'], { type: 'image/png' }), { status: 200, headers: { 'content-type': 'image/png' } });
+  });
+  await until(() => window.testLoader.completed.has(JSON.stringify([scope, 'file_final'])), 'final-attempt cacheReconnected must recover via 1-time retry');
+  assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, false, 'final-attempt cacheReconnected must not permanently pause cache');
+
+  // 2d. StoredThumbnails.load in-flight across clear() must NOT poison new user's misses; indexScope across deleteScope must NOT add keys.
+  let releaseGet, releaseKeys;
+  window.testStorage.get = () => new Promise(resolve => { releaseGet = () => resolve(null); });
+  window.testStorage.request = (store, mode) => {
+    if (store === 'thumbnails' && mode === 'readonly') {
+      return new Promise(resolve => { releaseKeys = () => resolve([JSON.stringify([scope, 'file_stale_idx'])]); });
+    }
+    return origReq(store, mode);
+  };
+  const keyM = JSON.stringify([scope, 'file_switch']);
+  const loadP = window.testStored.load(keyM);
+  await until(() => releaseGet, 'StoredThumbnails.load did not pause');
+  const idxP = window.testStored.indexScope(scope);
+  await until(() => releaseKeys, 'StoredThumbnails.indexScope did not pause');
+  window.testStored.clear();
+  releaseGet();
+  releaseKeys();
+  await Promise.all([loadP, idxP]);
+  assert.equal(window.testStored.misses.has(keyM), false, 'load from prior generation must not poison misses after clear()');
+  assert.equal(window.testStored.knownKeys.has(JSON.stringify([scope, 'file_stale_idx'])), false, 'indexScope from prior generation must not populate knownKeys after clear()');
+});
+
+test('1.0.5 상태 머신: 닫힌 popover 재오픈 컨트롤·리스너·refreshOnOpen·menusNeedSync·ChatGPTBridge·pointerdown·ComposerMentions onerror', async () => {
+  const dom = createDomStub();
+  const db = mockDatabase();
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+
+  // Build trigger button and a reusable [popover] menu element.
+  const button = new dom.StubElement('button');
+  button.setAttribute('aria-label', 'View 1 reference');
+  button.setAttribute('aria-controls', 'pop-menu-1');
+  button.setAttribute('aria-expanded', 'false');
+  dom.document.body.append(button);
+
+  let popoverOpen = true;
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('id', 'pop-menu-1');
+  menu.setAttribute('popover', 'manual');
+  const origMatches = menu.matches.bind(menu);
+  menu.matches = sel => sel === '[popover]:not(:popover-open)' ? !popoverOpen : origMatches(sel);
+  let removedListeners = 0;
+  menu.removeEventListener = (type, fn) => {
+    const list = menu.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) { list.splice(idx, 1); removedListeners += 1; }
+  };
+  const row = new dom.StubElement('div', 'One');
+  row.setAttribute('role', 'menuitem');
+  let onRecreateResolve, onRecreateCalls = 0;
+  const fakeQuery = { queryKey: ['chatgpt-reference-images', 'acc-1', 'ck1'], state: { data: [item1], fetchStatus: 'idle', dataUpdatedAt: Date.now() }, options: { placeholderData: [] }, observers: [{}] };
+  const providerFiber = {
+    memoizedProps: { cacheKey: 'ck1', onRecreate: () => { onRecreateCalls += 1; return new Promise(resolve => { onRecreateResolve = resolve; }); }, items: [item1] },
+    updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [fakeQuery] }), setQueryData() {} } }]] } },
+    return: null,
+  };
+  row.__reactFiber$x = { key: item1.id, return: providerFiber };
+  menu.append(row);
+  dom.document.body.append(menu);
+
+  let nativeImgFetches = 0;
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-sm-3',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: {
+      ...dom.document,
+      querySelectorAll: s => dom.body.querySelectorAll(s),
+      getElementById: id => id === 'pop-menu-1' ? menu : null,
+    },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    KeyboardEvent: class KeyboardEvent { constructor(type, init = {}) { this.type = type; Object.assign(this, init); } },
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    indexedDB: db,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: 'https://chatgpt.com/backend-api/estuary/content?id=file_1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [item1], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/backend-api/estuary/content')) { nativeImgFetches += 1; return new Response('img', { status: 200, headers: { 'content-type': 'image/png' } }); }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testBridge = nativeBridge;',
+      'window.testCatalog = catalogController;',
+      'window.testSession = cacheSession;',
+      'window.testMentions = composerMentions;',
+      'window.testInventory = inventory;',
+      'window.testPending = pendingRequests;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testNeedSync = file => menusNeedSync(file);',
+      'window.testSetScope = s => setScope(s);',
+    ],
+  });
+  await until(() => db.stores.has('catalogs'), 'db upgrade failed');
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-1' } });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+
+  // 1. Popover open -> close -> reopen removes old .ref-fast-controls & listeners (no duplicates), and trigger click calls refreshOnOpen().
+  window.testMenus.updateMenus();
+  assert.equal(menu.children.filter(c => c.className === 'ref-fast-controls').length, 1);
+  popoverOpen = false;
+  // menusNeedSync must ignore the closed popover even before updateMenus runs!
+  const openMenu2 = new dom.StubElement('div');
+  openMenu2.setAttribute('role', 'menu');
+  dom.document.body.append(openMenu2);
+  assert.equal(window.testNeedSync('file_1'), true, 'menusNeedSync must ignore closed popover and detect newly opened menu');
+  openMenu2.remove();
+
+  window.testMenus.updateMenus();
+  assert.equal(window.testMenus.mounted.has(menu), false, 'closed popover must unmount');
+  assert.equal(menu.children.filter(c => c.className === 'ref-fast-controls').length, 0, 'closing popover must remove .ref-fast-controls');
+  assert.ok(removedListeners >= 7, 'closing popover must detach all menu listeners');
+
+  let refreshOpens = 0;
+  const origRefreshOnOpen = window.testCatalog.refreshOnOpen.bind(window.testCatalog);
+  window.testCatalog.refreshOnOpen = () => { refreshOpens += 1; return origRefreshOnOpen(); };
+  dom.document.emit('click', { target: button });
+  assert.equal(refreshOpens, 1, 'clicking trigger button while controlled popover is closed must call refreshOnOpen()');
+
+  popoverOpen = true;
+  window.testMenus.updateMenus();
+  assert.equal(menu.children.filter(c => c.className === 'ref-fast-controls').length, 1, 'reopening popover must mount exactly one .ref-fast-controls');
+
+  // 2. pointerdown on fast-selection row must NOT prematurely set bypassUntil or fire native image release; must clear readOnlyHover.
+  window.testMenus.readOnlyHover = { row, state: window.testMenus.mounted.get(menu) };
+  window.testBridge.bypassUntil = 0;
+  dom.document.emit('pointerdown', { type: 'pointerdown', button: 0, target: row, preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(window.testBridge.bypassUntil, 0, 'pointerdown on fast-selection row must not prematurely set bypassUntil');
+  assert.equal(window.testMenus.readOnlyHover, null, 'beforeReferenceSelection must clear readOnlyHover');
+
+  // 3. pruneSelection aborts un-invoked selection when popover closes; superseded onRecreate must not clobber newer selection notice/aria-busy.
+  window.testBridge.selection = { controller: new AbortController(), menu, invoked: false };
+  popoverOpen = false;
+  window.testBridge.pruneSelection();
+  assert.equal(window.testBridge.selection, null, 'pruneSelection must abort un-invoked selection on closed popover');
+
+  popoverOpen = true;
+  window.testMenus.updateMenus();
+  const st = window.testMenus.mounted.get(menu);
+  let escapeDispatched = 0;
+  st.input.dispatchEvent = () => { escapeDispatched += 1; };
+  const origTransport = { scope, api: { verify: async () => new Response(JSON.stringify({ thumbnail_url: 'https://chatgpt.com/backend-api/estuary/content?id=file_1' }), { headers: { 'Content-Type': 'application/json' } }) } };
+  const sel1 = window.testBridge.selectOneReference(st, row, { cacheKey: 'ck1', reference: item1 }, origTransport);
+  await until(() => onRecreateResolve, 'onRecreate did not start');
+  // Simulate newer selection replacing this.selection while sel1's onRecreate is still pending.
+  const newerNotice = { text: 'new', detail: 'new', tokens: [{ icon: 'send', busy: true }], messageKey: 'sendingRegeneration' };
+  const newerOp = { controller: new AbortController(), menu, invoked: true };
+  window.testBridge.selection = newerOp;
+  st.notice = newerNotice;
+  st.menu.setAttribute('aria-busy', 'true');
+  onRecreateResolve(true);
+  await sel1;
+  assert.equal(st.notice, newerNotice, 'superseded onRecreate must not overwrite or clear newer selection notice');
+  assert.equal(st.menu.getAttribute('aria-busy'), 'true', 'superseded onRecreate must not strip aria-busy from active selection');
+  assert.equal(escapeDispatched, 0, 'superseded onRecreate must not dispatch Escape');
+  window.testBridge.selection = null;
+  // Verify non-superseded selection DOES dispatch Escape (proving KeyboardEvent stub is active).
+  onRecreateResolve = null;
+  const sel2 = window.testBridge.selectOneReference(st, row, { cacheKey: 'ck1', reference: item1 }, origTransport);
+  await until(() => onRecreateResolve, 'non-superseded onRecreate did not start');
+  onRecreateResolve(true);
+  await sel2;
+  assert.equal(escapeDispatched, 1, 'non-superseded onRecreate must dispatch Escape via KeyboardEvent');
+
+  // 4. ComposerMentions.cover img.onerror in active mode resets inventory to pending, clears pendingRequests cachedKey, and re-queues thumbnail.
+  const host = new dom.StubElement('span');
+  host._rect = { left: 0, top: 0, right: 20, bottom: 20, width: 20, height: 20 };
+  const box = new dom.StubElement('span');
+  box._rect = { left: 0, top: 0, right: 20, bottom: 20, width: 20, height: 20 };
+  host.append(box);
+  const k1 = JSON.stringify([scope, 'file_1']);
+  window.testLoader.tasks.clear();
+  window.testLoader.pendingQueue.clear();
+  window.testInventory.mark('file_1', 'ready');
+  const fakeJob = { scope, file: 'file_1', checking: true, cachedKey: k1 };
+  window.testPending.add(fakeJob);
+  window.testMentions.cover(host, box, k1, 'data:image/webp;base64,BROKEN');
+  const coverImg = host.children.find(c => c.dataset?.refFastMentionIcon !== undefined);
+  assert.ok(coverImg, 'cover img not created');
+  coverImg.onerror();
+  assert.equal(window.testInventory.items.get(item1.id)?.status, 'pending', 'cover onerror must mark inventory pending');
+  assert.equal(fakeJob.cachedKey, null, 'cover onerror must reset pendingRequests cachedKey');
+  assert.equal(window.testLoader.tasks.has(k1) || window.testLoader.pendingQueue.has(k1), true,
+    'cover onerror must re-queue thumbnail download');
+  window.testPending.delete(fakeJob);
+});
+
+test('1.0.5 코어 감사 회귀: bootstrapCatalog 동시 변이/invalidate·resolveCatalogRoot 배리어·미검증 소유자·needsPublish·BroadcastChannel saved', async () => {
+  const itemA = { id: 'AccountUserId_u~refimage_a', entity_name: 'Alpha', entity_type: 'asset', asset_pointer: 'sediment://file_a', thumbnail_asset_pointer: null };
+  const itemB = { id: 'AccountUserId_u~refimage_b', entity_name: 'Beta', entity_type: 'asset', asset_pointer: 'sediment://file_b', thumbnail_asset_pointer: null };
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+
+  // 1. In-flight bootstrapCatalog vs concurrent mutation (POST) and BroadcastChannel('invalidate'):
+  //    aborts pre-mutation bootstrap, prevents stale commit/broadcast, and prevents post-mutation coalescing onto stale bootstrap.
+  const channels = [];
+  const broadcasts = [];
+  class FakeBroadcastChannel {
+    constructor(name) { this.name = name; this.listeners = []; channels.push(this); }
+    addEventListener(type, fn) { if (type === 'message') this.listeners.push(fn); }
+    postMessage(data) {
+      broadcasts.push(data);
+      for (const ch of channels) if (ch !== this && ch.name === this.name) for (const fn of ch.listeners) fn({ data });
+    }
+  }
+  const db1 = mockDatabase();
+  let bootstrapCalls = 0;
+  let holdFirstBootstrap = true;
+  let firstBootstrapSignal = null;
+  let releaseFirstBootstrap = null;
+  let serverItems = [itemA];
+  let listMode = 'ok';
+  const r1 = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-core-1',
+    innerHeight: 800,
+    innerWidth: 1200,
+    indexedDB: db1,
+    localStorage: stateStorage(),
+    BroadcastChannel: FakeBroadcastChannel,
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const pathname = new URL(url).pathname;
+      const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      const signal = init?.signal || (input instanceof Request ? input.signal : undefined);
+      if (pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (pathname === '/backend-api/files/library/reference-images') {
+        if (method === 'POST') {
+          serverItems = [itemA, itemB];
+          return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        bootstrapCalls += 1;
+        if (holdFirstBootstrap) {
+          holdFirstBootstrap = false;
+          firstBootstrapSignal = signal;
+          await new Promise((resolve, reject) => {
+            releaseFirstBootstrap = resolve;
+            signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+          });
+        }
+        if (listMode === '500') return new Response('err', { status: 500 });
+        return new Response(JSON.stringify({ items: serverItems, next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testCatalog = catalogController;',
+      'window.testSession = cacheSession;',
+      'window.testPendingBootstrap = () => pendingBootstrap;',
+      'window.testSetScope = s => setScope(s);',
+      'window.testMenus = menuController;',
+    ],
+  });
+  await until(() => db1.stores.has('catalogs'), 'db1 upgrade failed');
+  const authHeaders = { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' };
+  await r1.window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  r1.window.testSession.begin();
+  await until(() => firstBootstrapSignal, 'initial bootstrapCatalog did not start');
+  assert.ok(r1.window.testPendingBootstrap(), 'pendingBootstrap must be active while first page is in flight');
+
+  // Mutation completes while pre-mutation bootstrap is in flight.
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images', { method: 'POST', headers: authHeaders });
+  assert.equal(firstBootstrapSignal.aborted, true, 'mutation must abort in-flight bootstrapController.signal');
+  assert.equal(r1.window.testPendingBootstrap(), null, 'mutation must clear pendingBootstrap so post-mutation GET cannot coalesce');
+
+  // Post-mutation GET must start a fresh bootstrap and return [itemA, itemB].
+  const postMutBody = await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders }).then(r => r.json());
+  assert.deepEqual(postMutBody.items.map(i => i.id), [itemA.id, itemB.id], 'post-mutation GET must see fresh list');
+  await until(() => db1.stores.get('catalogs').get(scope)?.pages?.[0]?.items?.length === 2, 'fresh post-mutation catalog did not save');
+
+  // Part B: BroadcastChannel('invalidate') during in-flight bootstrapCatalog also aborts & clears pendingBootstrap without setting catalogError.
+  db1.stores.get('catalogs').delete(scope);
+  r1.window.testSetScope(null);
+  r1.window.testCatalog.records.clear();
+  broadcasts.length = 0;
+  holdFirstBootstrap = true;
+  firstBootstrapSignal = null;
+  const staleReq = r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders });
+  await until(() => firstBootstrapSignal, 'second bootstrap did not pause');
+  const peer = new FakeBroadcastChannel('reference-menu-fast-v1');
+  peer.postMessage({ type: 'invalidate', scope });
+  assert.equal(firstBootstrapSignal.aborted, true, 'BroadcastChannel invalidate must abort in-flight bootstrapController');
+  assert.equal(r1.window.testPendingBootstrap(), null, 'BroadcastChannel invalidate must clear pendingBootstrap');
+  await staleReq;
+  assert.equal(r1.window.__referenceMenuFastStatus().catalogFetchFailed, false, 'aborted stale bootstrap must not set catalogError');
+  assert.equal(r1.window.testCatalog.records.has(scope), false, 'aborted stale bootstrap must not write to catalogs');
+  assert.equal(db1.stores.get('catalogs').has(scope), false, 'aborted stale bootstrap must not write to IDB');
+  assert.equal(broadcasts.some(m => m.type === 'saved'), false, 'aborted stale bootstrap must not broadcast saved');
+
+  // 2. catalogController.needsPublish survives a failed Session #1 after invalidation and publishes on Session #2;
+  //    BroadcastChannel('saved') reloads IDB record so refreshIfDue honors catalogRefreshMinutes without ping-pong.
+  const dom = createDomStub();
+  let publishedItems = null;
+  const fakeQuery = { queryKey: ['chatgpt-reference-images', 'acc-1', 'ck1'], state: { data: [itemA], fetchStatus: 'idle' }, options: {}, observers: [{}] };
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  const row = new dom.StubElement('div', 'Alpha');
+  row.setAttribute('role', 'menuitem');
+  row.__reactFiber$x = {
+    key: itemA.id,
+    return: {
+      memoizedProps: { cacheKey: 'ck1', onRecreate: () => true, items: [itemA] },
+      updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [fakeQuery] }), setQueryData: (_k, data) => { publishedItems = data; fakeQuery.state.data = data; } } }]] } },
+      return: null,
+    },
+  };
+  menu.append(row);
+  r1.window.testMenus.mounted.set(menu, { menu, rows: [row], filteredRows: [row], references: new Map(), rowsByFile: new Map(), details: new Map(), status: new dom.StubElement('small') });
+
+  // Bootstrap fresh [itemA] first so activeScope === scope.
+  serverItems = [itemA];
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders });
+  await until(() => r1.window.testCatalog.records.has(scope), 'catalog did not activate');
+
+  // Peer broadcasts 'invalidate' -> sets needsPublish = true and clears indexed/records.
+  peer.postMessage({ type: 'invalidate', scope });
+  assert.equal(r1.window.testCatalog.needsPublish, true);
+
+  // Session #1 fails with 500 -> needsPublish MUST remain true!
+  listMode = '500';
+  r1.window.testCatalog.refreshOnOpen();
+  await until(() => r1.window.testCatalog.sessions.get(scope)?.failed === true, 'Session #1 did not fail');
+  assert.equal(r1.window.testCatalog.needsPublish, true, 'failed Session #1 must not clear needsPublish');
+
+  // Session #2 succeeds with [itemA, itemB] -> MUST publish to React Query and then clear needsPublish.
+  listMode = 'ok';
+  serverItems = [itemA, itemB];
+  publishedItems = null;
+  r1.window.testCatalog.refreshOnOpen();
+  await until(() => r1.window.testCatalog.sessions.get(scope)?.complete === true, 'Session #2 did not complete');
+  assert.deepEqual([...(publishedItems || []).map(i => i.id)], [itemA.id, itemB.id], 'Session #2 must publish updated catalog after Session #1 failure');
+  assert.equal(r1.window.testCatalog.needsPublish, false, 'needsPublish must clear after onComplete publishes');
+
+  // Verify setScope(null) clears needsPublish.
+  r1.window.testCatalog.needsPublish = true;
+  r1.window.testSetScope(null);
+  assert.equal(r1.window.testCatalog.needsPublish, false, 'setScope(null) must clear needsPublish');
+
+  // Re-activate scope for BroadcastChannel 'saved' ping-pong test.
+  serverItems = [itemA];
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders });
+  await until(() => r1.window.testCatalog.records.has(scope), 're-activation failed');
+  const callsBeforeSaved = bootstrapCalls;
+  broadcasts.length = 0;
+  publishedItems = null;
+  // Another tab saves [itemA, itemB] to IDB and broadcasts 'saved'.
+  const peerSavedAt = Date.now() - 5000;
+  db1.stores.get('catalogs').set(scope, { key: scope, savedAt: peerSavedAt, identity: 'user-1', provisional: false, pages: [{ items: [itemA, itemB], next_cursor: null }] });
+  peer.postMessage({ type: 'saved', scope });
+  await until(() => r1.window.testCatalog.records.get(scope)?.savedAt === peerSavedAt, 'saved handler must reload fresh record from IDB');
+  assert.deepEqual([...(publishedItems || []).map(i => i.id)], [itemA.id, itemB.id], 'saved handler must publish reloaded record to mounted menu');
+  // Opening the menu now must honor catalogRefreshMinutes: 0 live fetches and 0 ping-pong broadcasts!
+  r1.window.testCatalog.refreshOnOpen();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bootstrapCalls, callsBeforeSaved, 'refreshIfDue must use IDB-reloaded record without live refetch');
+  assert.equal(broadcasts.filter(m => m.type === 'saved').length, 1, 'tab must not ping-pong saved broadcast back');
+
+  // 2b. Closed-menu cross-tab 'saved' (both standalone and after 'invalidate') keeps needsPublish=true until menu opens,
+  //     then updateMenus() publishes fresh catalog to React Query with 0 live fetches.
+  r1.window.testMenus.mounted.delete(menu);
+  fakeQuery.state.data = [itemA];
+  publishedItems = null;
+  const standaloneSavedAt = peerSavedAt + 1000;
+  db1.stores.get('catalogs').set(scope, { key: scope, savedAt: standaloneSavedAt, identity: 'user-1', provisional: false, pages: [{ items: [itemA, itemB], next_cursor: null }] });
+  peer.postMessage({ type: 'saved', scope });
+  await until(() => r1.window.testCatalog.records.get(scope)?.savedAt === standaloneSavedAt, 'closed-menu saved must reload IDB record');
+  assert.equal(r1.window.testCatalog.needsPublish, true, 'closed-menu saved must keep needsPublish=true until a menu opens');
+  assert.equal(publishedItems, null);
+  const callsBeforeClosedOpen = bootstrapCalls;
+  r1.window.testMenus.mounted.set(menu, { menu, rows: [row], filteredRows: [row], references: new Map(), rowsByFile: new Map(), details: new Map(), status: new dom.StubElement('small') });
+  r1.window.testMenus.updateMenus();
+  r1.window.testCatalog.refreshOnOpen();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...(publishedItems || []).map(i => i.id)], [itemA.id, itemB.id], 'opening menu after closed-menu saved must publish to React Query');
+  assert.equal(r1.window.testCatalog.needsPublish, false, 'needsPublish must clear once publish applies to mounted menu');
+  assert.equal(bootstrapCalls, callsBeforeClosedOpen, 'opening menu after closed-menu saved must make 0 live fetches');
+
+  // Closed-menu 'invalidate' followed by 'saved' (backgroundCatalogs.get(scope) is undefined) must also publish on open with 0 live fetches.
+  r1.window.testMenus.mounted.delete(menu);
+  fakeQuery.state.data = [itemA];
+  publishedItems = null;
+  peer.postMessage({ type: 'invalidate', scope });
+  assert.equal(r1.window.testCatalog.sessions.has(scope), false);
+  const afterInvSavedAt = standaloneSavedAt + 1000;
+  db1.stores.get('catalogs').set(scope, { key: scope, savedAt: afterInvSavedAt, identity: 'user-1', provisional: false, pages: [{ items: [itemA, itemB], next_cursor: null }] });
+  peer.postMessage({ type: 'saved', scope });
+  await until(() => r1.window.testCatalog.records.get(scope)?.savedAt === afterInvSavedAt, 'post-invalidate saved must reload IDB record');
+  assert.equal(r1.window.testCatalog.needsPublish, true);
+  r1.window.testMenus.mounted.set(menu, { menu, rows: [row], filteredRows: [row], references: new Map(), rowsByFile: new Map(), details: new Map(), status: new dom.StubElement('small') });
+  r1.window.testMenus.updateMenus();
+  r1.window.testCatalog.refreshOnOpen();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...(publishedItems || []).map(i => i.id)], [itemA.id, itemB.id], 'opening menu after closed-menu invalidate+saved must publish to React Query');
+  assert.equal(r1.window.testCatalog.needsPublish, false);
+  assert.equal(bootstrapCalls, callsBeforeClosedOpen, 'opening menu after closed-menu invalidate+saved must make 0 live fetches');
+  r1.window.testMenus.mounted.delete(menu);
+
+  // 2c. Prior bootstrapCatalog 500 (catalogError=true) must NOT disable cacheSession.start's 1-time retry when recovered begin() is aborted by concurrent mutation.
+  r1.window.testSession.stop();
+  db1.stores.get('catalogs').delete(scope);
+  r1.window.testCatalog.records.clear();
+  listMode = '500';
+  r1.window.testSession.begin();
+  await until(() => r1.window.__referenceMenuFastStatus().catalogFetchFailed === true && !r1.window.testSession.running,
+    'prior 500 startup failure did not leave catalogError=true');
+  listMode = 'ok';
+  serverItems = [itemA];
+  holdFirstBootstrap = true;
+  firstBootstrapSignal = null;
+  r1.window.testSession.begin();
+  await until(() => firstBootstrapSignal, 'recovered bootstrapCatalog did not start');
+  assert.equal(r1.window.__referenceMenuFastStatus().catalogFetchFailed, false, 'bootstrapCatalog entry must clear stale catalogError');
+  await r1.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images', { method: 'POST', headers: authHeaders });
+  assert.equal(firstBootstrapSignal.aborted, true);
+  await until(() => r1.window.__referenceMenuFastStatus().scopeReady && db1.stores.get('catalogs').get(scope)?.pages?.[0]?.items?.length === 2,
+    'cacheSession.start must retry after mutation abort even following a prior startup 500');
+  assert.equal(r1.window.testSession.running, true);
+  assert.equal(r1.window.__referenceMenuFastStatus().catalogFetchFailed, false);
+  r1.window.testSession.stop();
+
+  // 3. resolveCatalogRoot microtask barrier: handleMenuImage waiter resumes ONLY AFTER readOnlyCatalog & syncReadOnlyRows complete.
+  const domRo = createDomStub();
+  let holdRoRead = false, releaseRoRead = null;
+  const dbRo = mockDatabase({
+    commit: async (name, mode) => {
+      if (holdRoRead && name === 'catalogs' && mode === 'readonly') {
+        holdRoRead = false;
+        await new Promise(resolve => { releaseRoRead = resolve; });
+      }
+    },
+  });
+  let liveRoImgFetches = 0;
+  const roMenu = new domRo.StubElement('div');
+  roMenu.setAttribute('role', 'menu');
+  const roRow = new domRo.StubElement('div');
+  roRow.setAttribute('role', 'menuitem');
+  roRow.append('Alpha');
+  roMenu.append(roRow);
+  domRo.document.body.append(roMenu);
+  const rRo = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...domRo.document, querySelectorAll: s => domRo.body.querySelectorAll(s) },
+    NodeFilter: domRo.NodeFilter,
+    Element: domRo.StubElement,
+    indexedDB: dbRo,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/backend-api/estuary/content?id=file_a')) { liveRoImgFetches += 1; return new Response('live-img', { status: 200 }); }
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testReadOnlyPending = readOnlyPending;',
+      'window.testCancelRo = () => cancelReadOnlyPending();',
+      'window.testPendingRoot = () => pendingCatalogRoot;',
+    ],
+  });
+  await until(() => dbRo.stores.has('catalogs') && dbRo.stores.has('thumbnails'), 'dbRo upgrade failed');
+  dbRo.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [itemA], next_cursor: null }] });
+  const thumbKeyA = JSON.stringify([scope, 'file_a']);
+  dbRo.stores.get('thumbnails').set(thumbKeyA, { key: thumbKeyA, identity: 'user-1', savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,RO1' });
+  await rRo.window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  // Mount roMenu with lastItemCount === 1 and empty readOnlyByFile (so menusNeedSync returns false!).
+  const roState = rRo.window.testMenus.addSearch(roMenu);
+  roState.lastItemCount = 1;
+  roState.rows = [roRow];
+  roState.readOnlyRefs.clear();
+  roState.readOnlyByFile.clear();
+  holdRoRead = true;
+  const roListP = rRo.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders });
+  await until(() => releaseRoRead && rRo.window.testPendingRoot(), 'serveCatalogReadOnly did not pause inside resolveCatalogRoot');
+  const roImgP = rRo.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_a');
+  roImgP.catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+  releaseRoRead();
+  await roListP;
+  await until(() => rRo.window.testReadOnlyPending.size === 1, 'handleMenuImage waiter must hold request after resolveCatalogRoot syncs rows');
+  assert.equal(liveRoImgFetches, 0, 'resolveCatalogRoot barrier must prevent microtask race live network fetch');
+  rRo.window.testCancelRo();
+  await assert.rejects(roImgP, { name: 'AbortError' });
+
+  // 4. Owner-unverified rows in paintVisible + handleMenuImage + ThumbnailLoader.pumpImages no-deadlock safety net.
+  const domOwn = createDomStub();
+  const dbOwn = mockDatabase();
+  const unverifiedRef = { id: 'AccountUserId_real~refimage_unver', entity_name: 'Unver', entity_type: 'asset', asset_pointer: 'sediment://file_unver', thumbnail_asset_pointer: null };
+  let liveMetaCalls = 0, liveImgCalls = 0;
+  const ownMenu = new domOwn.StubElement('div');
+  ownMenu.setAttribute('role', 'menu');
+  const ownRow = new domOwn.StubElement('div', 'Unver');
+  ownRow.setAttribute('role', 'menuitem');
+  const ownQuery = { queryKey: ['chatgpt-reference-images', 'acc-1', 'ck-own'], state: { data: [unverifiedRef], fetchStatus: 'idle' }, options: {}, observers: [{}] };
+  ownRow.__reactFiber$x = {
+    key: unverifiedRef.id,
+    return: {
+      memoizedProps: { cacheKey: 'ck-own', onRecreate: () => true, items: [unverifiedRef] },
+      updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [ownQuery] }), setQueryData() {} } }]] } },
+      return: null,
+    },
+  };
+  ownMenu.append(ownRow);
+  domOwn.document.body.append(ownMenu);
+  const rOwn = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-core-own',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...domOwn.document, querySelectorAll: s => domOwn.body.querySelectorAll(s) },
+    NodeFilter: domOwn.NodeFilter,
+    Element: domOwn.StubElement,
+    indexedDB: dbOwn,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/backend-api/files/download/file_unver')) {
+        liveMetaCalls += 1;
+        return new Response(JSON.stringify({ download_url: 'https://oaiusercontent.com/ok' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/backend-api/estuary/content?id=file_unver')) {
+        liveImgCalls += 1;
+        return new Response(new Blob(['img'], { type: 'image/png' }), { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testSession = cacheSession;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testScope = () => activeScope;',
+      'window.testSources = referenceSources;',
+      'window.testWaitMenuImg = (f, s, d, sc, k, p) => waitForMenuImage(f, s, d, sc, k, p);',
+    ],
+  });
+  await until(() => dbOwn.stores.has('catalogs') && dbOwn.stores.has('thumbnails'), 'dbOwn upgrade failed');
+  await rOwn.window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  rOwn.window.testSession.begin();
+  // Empty initial catalog activates provisional scope ["user-1","acc-1"].
+  const provScope = JSON.stringify(['user-1', 'acc-1']);
+  await until(() => rOwn.window.testScope() === provScope, 'provisional scope did not activate');
+
+  const ownState = rOwn.window.testMenus.addSearch(ownMenu);
+  ownState.rows = [ownRow];
+  ownState.filteredRows = [ownRow];
+  rOwn.window.testMenus.paintVisible(ownState);
+  assert.equal(ownState.references.has(ownRow), false, 'paintVisible must not bind owner-mismatched row into state.references');
+  assert.equal(ownState.rowsByFile.has('file_unver'), false, 'paintVisible must not bind owner-mismatched row into state.rowsByFile');
+  assert.equal(rOwn.window.testSources.has('file_unver'), false, 'paintVisible must not populate referenceSources for owner-mismatched row');
+
+  // Even if rowsByFile/references were somehow populated with an owner-mismatched row, handleMenuImage must pass through.
+  ownState.references.set(ownRow, unverifiedRef);
+  ownState.rowsByFile.set('file_unver', new Set([ownRow]));
+  const metaRes = await rOwn.window.fetch('https://chatgpt.com/backend-api/files/download/file_unver?download_intent=false&inline=true');
+  assert.equal(metaRes.ok, true);
+  assert.equal(liveMetaCalls, 1, 'owner-unverified metadata fetch must pass through without deadlock');
+  const imgRes = await rOwn.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_unver');
+  assert.equal(imgRes.ok, true);
+  assert.equal(liveImgCalls, 1, 'owner-unverified image fetch must pass through');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dbOwn.stores.get('thumbnails').has(JSON.stringify([provScope, 'file_unver'])), false,
+    'owner-unverified image fetch must not cache under provisional scope');
+
+  // Directly verify ThumbnailLoader.pumpImages releases uncached download=null metadata jobs instead of deadlocking.
+  let orphanPerformCalls = 0;
+  const orphanP = rOwn.window.testWaitMenuImg('file_orphan', undefined, null, provScope, 'metadata', async () => {
+    orphanPerformCalls += 1;
+    return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } });
+  });
+  rOwn.window.testLoader.pumpImages();
+  const orphanRes = await orphanP;
+  assert.equal(orphanPerformCalls, 1, 'pumpImages must release uncached download=null job via releaseNativeImages');
+  assert.equal((await orphanRes.json()).ok, true);
+  rOwn.window.testSession.stop();
+});
+
+test('1.0.5 UI 감사 회귀: selectOneReference passThrough 폴백·닫힌 popover 완전 정리/비동기 가드/toggle/FocusGate·preview top-layer·catalogError·readOnly 재연결·handleMenuImage', async () => {
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const authHeaders = { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' };
+
+  // 1. selectOneReference passThrough fallback row.click() must NOT be swallowed by beforeReferenceSelection;
+  //    closed [popover] unmount cleans thumbnails/icon/hidden/readOnly state; async paint guards;
+  //    mount() capture-phase toggle listener; ReferenceFocusGate.active() respects closed popover;
+  //    .ref-fast-preview uses popover="manual" + showPopover/hidePopover + inset:auto; margin:0;.
+  const dom = createDomStub({ hidden: false });
+  const head = new dom.StubElement('head');
+  dom.document.head = head;
+  let popoverOpen = true;
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('popover', 'manual');
+  const origMenuMatches = menu.matches.bind(menu);
+  menu.matches = sel => sel === '[popover]:not(:popover-open)' ? !popoverOpen : origMenuMatches(sel);
+
+  const row = new dom.StubElement('div', 'One');
+  row.setAttribute('role', 'menuitem');
+  const iconSlot = new dom.StubElement('span');
+  iconSlot.setAttribute('data-leading-icon-slot', 'menu');
+  row.append(iconSlot);
+  const fakeQuery = { queryKey: ['chatgpt-reference-images', 'acc-1', 'ck1'], state: { data: [item1], fetchStatus: 'idle', dataUpdatedAt: Date.now() }, options: {}, observers: [{}] };
+  row.__reactFiber$x = {
+    key: item1.id,
+    return: {
+      memoizedProps: { cacheKey: 'ck1', onRecreate: () => true, items: [item1] },
+      updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [fakeQuery] }), setQueryData() {} } }]] } },
+      return: null,
+    },
+  };
+  menu.append(row);
+  dom.document.body.append(menu);
+
+  // Track showPopover / hidePopover on .ref-fast-preview box.
+  let previewShowCalls = 0, previewHideCalls = 0, previewIsOpen = false;
+  const origCreateEl = dom.document.createElement;
+  dom.document.createElement = tag => {
+    const el = origCreateEl(tag);
+    if (tag === 'div') {
+      el.showPopover = () => { previewShowCalls += 1; previewIsOpen = true; };
+      el.hidePopover = () => { previewHideCalls += 1; previewIsOpen = false; };
+      const baseMatches = el.matches.bind(el);
+      el.matches = sel => sel === ':popover-open' ? previewIsOpen : baseMatches(sel);
+    }
+    return el;
+  };
+
+  const frames = [];
+  let holdThumbRead = false, releaseThumbRead = null;
+  const db = mockDatabase({
+    commit: async (name, mode) => {
+      if (holdThumbRead && name === 'thumbnails' && mode === 'readonly') {
+        holdThumbRead = false;
+        await new Promise(resolve => { releaseThumbRead = resolve; });
+      }
+    },
+  });
+  let verifyUrl = 'https://chatgpt.com/backend-api/estuary/content?id=file_1';
+  let nativeReleaseCalls = 0;
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-ui-1',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...dom.document, querySelectorAll: s => dom.body.querySelectorAll(s) },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    HTMLImageElement: dom.StubElement,
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: fn => frames.push(fn),
+    window: { addEventListener() {}, removeEventListener() {}, setInterval: null, clearInterval() {} },
+    indexedDB: db,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/thumbnail_url')) return new Response(JSON.stringify({ thumbnail_url: verifyUrl }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [item1], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/backend-api/estuary/content')) {
+        nativeReleaseCalls += 1;
+        return new Response('img', { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testBridge = nativeBridge;',
+      'window.testSession = cacheSession;',
+      'window.testHover = hoverPreview;',
+      'window.testFocusGate = focusGate;',
+      'window.testThumbCache = thumbnailCache;',
+      'window.testWaitImg = (f, s, d, sc, k, p) => waitForMenuImage(f, s, d, sc, k, p);',
+      'window.testSetScope = s => setScope(s);',
+    ],
+  });
+  await until(() => db.stores.has('catalogs') && db.stores.has('thumbnails'), 'db upgrade failed');
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+  window.testMenus.updateMenus();
+  const state = window.testMenus.mounted.get(menu);
+  assert.ok(state, 'popover menu must mount');
+
+  // 1a. Verify .ref-fast-preview CSS has inset:auto and margin:0, and showPopover/hidePopover are invoked.
+  const styleEl = head.children.find(c => c.tagName === 'STYLE');
+  assert.ok(styleEl?.textContent.includes('.ref-fast-preview { position:fixed; inset:auto; margin:0;'),
+    '.ref-fast-preview CSS must enforce inset:auto; margin:0; for top-layer popover positioning');
+  window.testMenus.showHoverPreview({ key: 'k-prev', reference: item1, context: { row, state, container: menu, scope }, status: 'loading', url: null });
+  assert.equal(window.testMenus.previewPanel.box.getAttribute('popover'), 'manual', '.ref-fast-preview must set popover="manual"');
+  assert.equal(previewShowCalls, 1, 'showing hover preview must call showPopover()');
+  assert.equal(previewIsOpen, true);
+  window.testHover.close();
+  assert.equal(previewHideCalls, 1, 'hiding hover preview must call hidePopover()');
+  assert.equal(previewIsOpen, false);
+  assert.equal(window.testMenus.previewPanel.box.hidden, true);
+
+  // 1b. selectOneReference passThrough fallback row.click() must NOT be blocked by beforeReferenceSelection!
+  await until(() => !window.testMenus.scheduled, 'initial schedule');
+  window.testThumbCache.memory.set(JSON.stringify([scope, 'file_1']), { key: JSON.stringify([scope, 'file_1']), identity: 'user-1', savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,CACHED1', persisted: true });
+  verifyUrl = 'https://chatgpt.com/backend-api/estuary/content?id=file_MISMATCH';
+  let fallbackBlocked = false, fallbackNativeRan = false;
+  row.click = () => {
+    const ev = {
+      type: 'click', button: 0, target: row,
+      preventDefault() { fallbackBlocked = true; },
+      stopImmediatePropagation() { fallbackBlocked = true; },
+    };
+    dom.document.emit('click', ev);
+    if (!fallbackBlocked) fallbackNativeRan = true;
+  };
+  const heldReq = window.testWaitImg('file_1', undefined, async () => {
+    nativeReleaseCalls += 1;
+    return new Response('released-img', { status: 200 });
+  }, scope, 'image');
+  window.testBridge.bypassUntil = 0;
+  const beforeFallbacks = window.__referenceMenuFastStatus().fastFallbacks;
+  dom.document.emit('click', { type: 'click', button: 0, target: row, preventDefault() {}, stopImmediatePropagation() {} });
+  await until(() => window.__referenceMenuFastStatus().fastFallbacks === beforeFallbacks + 1, 'fallback did not trigger');
+  assert.equal(fallbackBlocked, false, 'passThrough fallback row.click() must NOT be swallowed by beforeReferenceSelection');
+  assert.equal(fallbackNativeRan, true, 'native click handler must receive passThrough fallback row.click()');
+  assert.ok(window.testBridge.bypassUntil > Date.now() - 1000, 'passThrough fallback must set bypassUntil');
+  const releasedRes = await heldReq;
+  assert.equal(await releasedRes.text(), 'released-img', 'passThrough fallback must release held native images');
+
+  // Meanwhile, a non-passThrough user click while another selection is active IS still blocked.
+  window.testBridge.selection = { controller: new AbortController(), menu, invoked: false };
+  let secondClickBlocked = false;
+  dom.document.emit('click', { type: 'click', button: 0, target: row, preventDefault() { secondClickBlocked = true; }, stopImmediatePropagation() { secondClickBlocked = true; } });
+  assert.equal(secondClickBlocked, true, 'non-passThrough click during active selection must still be blocked');
+  window.testBridge.selection = null;
+
+  // 1c. Closed [popover] unmount cleanup + async paint guard + capture toggle listener + ReferenceFocusGate.active().
+  const tKey = JSON.stringify([scope, 'file_1']);
+  window.testMenus.paint(row, { key: tKey, dataUrl: 'data:image/webp;base64,P1' });
+  row.hidden = true;
+  state.readOnlyRefs.set(row, item1);
+  state.readOnlyByFile.set('file_1', new Set([row]));
+  state.lastReadOnlySnapshot = { scope };
+  assert.equal(menu.querySelectorAll('[data-ref-fast-thumbnail]').length, 1);
+  assert.equal(menu.querySelectorAll('[data-ref-fast-icon]').length, 1);
+
+  // Schedule a deferred paint AND an in-flight async cachedThumbnail read before closing the popover.
+  // (Notice row.hidden must be false during paintVisible so visibleRows includes row, then set true right after!)
+  row.hidden = false;
+  window.testMenus.scheduleMenuPaint(state);
+  window.testThumbCache.memory.set(tKey, { key: tKey, identity: 'user-1', savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,ASYNC1', persisted: true });
+  window.testThumbCache.load = new Promise(resolve => { releaseThumbRead = resolve; });
+  window.testMenus.paintVisible(state);
+  row.hidden = true;
+
+  // Close popover (without data-state="closed") -> ReferenceFocusGate.active() must immediately return false!
+  popoverOpen = false;
+  assert.equal(window.testFocusGate.active(menu), false, 'ReferenceFocusGate.active must return false for closed [popover] menu');
+  assert.equal(window.testFocusGate.keeps(menu, { relatedTarget: null }), false, 'ReferenceFocusGate.keeps must allow blur on closed popover');
+
+  // Dispatch capture-phase toggle event on menu -> must schedule updateMenus(); toggle on preview tooltip must NOT schedule.
+  window.testMenus.scheduled = false;
+  dom.document.emit('toggle', { type: 'toggle', target: window.testMenus.previewPanel.box });
+  assert.equal(window.testMenus.scheduled, false, 'toggle on non-menu tooltip popover must not trigger schedule()');
+  dom.document.emit('toggle', { type: 'toggle', target: menu });
+  assert.equal(window.testMenus.scheduled, true, 'capture-phase toggle on [role="menu"] must trigger schedule()');
+
+  // Also test wrapper [popover] containing [role="menu"].
+  const wrapperPopover = new dom.StubElement('div');
+  const innerMenu = new dom.StubElement('div');
+  innerMenu.setAttribute('role', 'menu');
+  wrapperPopover.append(innerMenu);
+  window.testMenus.scheduled = false;
+  dom.document.emit('toggle', { type: 'toggle', target: wrapperPopover });
+  assert.equal(window.testMenus.scheduled, true, 'capture-phase toggle on container holding [role="menu"] must trigger schedule()');
+
+  // Unmount closed popover via updateMenus() -> must strip thumbnails, refFastIcon, row.hidden, readOnly maps.
+  window.testMenus.updateMenus();
+  assert.equal(window.testMenus.mounted.has(menu), false);
+  assert.equal(menu.querySelectorAll('[data-ref-fast-thumbnail]').length, 0, 'closed popover cleanup must remove painted thumbnails');
+  assert.equal(menu.querySelectorAll('[data-ref-fast-icon]').length, 0, 'closed popover cleanup must delete dataset.refFastIcon');
+  assert.equal(row.hidden, false, 'closed popover cleanup must reset row.hidden on connected menu items');
+  assert.equal(state.readOnlyRefs.size, 0, 'closed popover cleanup must clear readOnlyRefs');
+  assert.equal(state.readOnlyByFile.size, 0, 'closed popover cleanup must clear readOnlyByFile');
+  assert.equal(state.lastReadOnlySnapshot, null, 'closed popover cleanup must clear lastReadOnlySnapshot');
+
+  // Flush queued rAF paint and suspended async IDB read -> MUST NOT paint into closed/unmounted popover!
+  while (frames.length) frames.shift()();
+  releaseThumbRead();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(menu.querySelectorAll('[data-ref-fast-thumbnail]').length, 0, 'async paintVisible/scheduleMenuPaint must not paint into unmounted/closed popover');
+  window.testSession.stop();
+
+  // 2. showStatus() includes catalogError when !isActiveScope(), and setScope(null) / route change resets it unconditionally.
+  const domErr = createDomStub();
+  const errMenu = new domErr.StubElement('div');
+  errMenu.setAttribute('role', 'menu');
+  const errRow = new domErr.StubElement('div', 'One');
+  errRow.setAttribute('role', 'menuitem');
+  errMenu.append(errRow);
+  domErr.document.body.append(errMenu);
+  const loc = { href: 'https://chatgpt.com/c/chat-err-1', origin: 'https://chatgpt.com' };
+  const rErr = loadRuntime({
+    managed: true,
+    location: loc,
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...domErr.document, querySelectorAll: s => domErr.body.querySelectorAll(s) },
+    NodeFilter: domErr.NodeFilter,
+    Element: domErr.StubElement,
+    indexedDB: mockDatabase(),
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) return new Response('err', { status: 500 });
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testSession = cacheSession;',
+      'window.testSetScope = s => setScope(s);',
+      'window.testSyncRoute = () => syncChatRoute();',
+    ],
+  });
+  await rErr.window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  const errState = rErr.window.testMenus.addSearch(errMenu);
+  errState.rows = [errRow];
+  rErr.window.testSession.begin();
+  await until(() => rErr.window.__referenceMenuFastStatus().catalogFetchFailed === true && !rErr.window.testSession.running,
+    'bootstrap 500 must leave catalogError=true even after cacheSession.resume failed-start cancel');
+  rErr.window.testMenus.showStatus(errState);
+  assert.ok(errState.status.textContent.includes('☷!'), 'showStatus must render catalogFailed (☷!) when !isActiveScope()');
+
+  // Unconditional reset in setScope(null) even when activeScope is already null.
+  rErr.window.testSetScope(null);
+  assert.equal(rErr.window.__referenceMenuFastStatus().catalogFetchFailed, false, 'setScope(null) must unconditionally clear catalogError');
+  rErr.window.testMenus.showStatus(errState);
+  assert.equal(errState.status.textContent.includes('☷!'), false, 'status bar must clear ☷! after setScope(null)');
+
+  // Fail again and navigate to another chat -> syncChatRoute clears stale catalogError.
+  rErr.window.testSession.begin();
+  await until(() => rErr.window.__referenceMenuFastStatus().catalogFetchFailed === true && !rErr.window.testSession.running);
+  loc.href = 'https://chatgpt.com/c/chat-err-2';
+  rErr.window.testSyncRoute();
+  assert.equal(rErr.window.__referenceMenuFastStatus().catalogFetchFailed, false, 'navigating away must clear stale catalogError');
+
+  // 3. readOnlySnapshot reconnect re-hydration (same items array reference) + handleMenuImage read-only abort & misses races.
+  const domRec = createDomStub();
+  let failOpen = true;
+  let holdCatalogRo = false, releaseCatalogRo = null;
+  const dbRec = mockDatabase({
+    commit: async (name, mode) => {
+      if (holdCatalogRo && name === 'catalogs' && mode === 'readonly') {
+        holdCatalogRo = false;
+        await new Promise(resolve => { releaseCatalogRo = resolve; });
+      }
+    },
+  });
+  const origRecOpen = dbRec.open.bind(dbRec);
+  dbRec.open = (name, version) => {
+    if (failOpen) {
+      const req = { error: new DOMException('Unavailable', 'UnknownError') };
+      queueMicrotask(() => req.onerror?.());
+      return req;
+    }
+    return origRecOpen(name, version);
+  };
+  const sharedItems = [item1];
+  const recMenu = new domRec.StubElement('div');
+  recMenu.setAttribute('role', 'menu');
+  const recRow = new domRec.StubElement('div', 'One');
+  recRow.setAttribute('role', 'menuitem');
+  const recQuery = { queryKey: ['chatgpt-reference-images', 'acc-1', 'ck-rec'], state: { data: sharedItems, fetchStatus: 'idle' }, options: {}, observers: [{}] };
+  recRow.__reactFiber$x = {
+    key: item1.id,
+    return: {
+      memoizedProps: { cacheKey: 'ck-rec', onRecreate: () => true, items: sharedItems },
+      updateQueue: { memoCache: { data: [[{ get: () => null, query: {}, queryClient: { getQueryCache: () => ({ findAll: () => [recQuery] }), setQueryData() {} } }]] } },
+      return: null,
+    },
+  };
+  recMenu.append(recRow);
+  domRec.document.body.append(recMenu);
+
+  let roMissLiveFetches = 0;
+  const rRec = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...domRec.document, querySelectorAll: s => domRec.body.querySelectorAll(s) },
+    NodeFilter: domRec.NodeFilter,
+    Element: domRec.StubElement,
+    indexedDB: dbRec,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.includes('/backend-api/estuary/content?id=file_1')) { roMissLiveFetches += 1; return new Response('live-ro', { status: 200 }); }
+      return new Response(JSON.stringify({ items: [], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testStorage = storage;',
+      'window.testStored = storedThumbnails;',
+      'window.testReadOnlyPending = readOnlyPending;',
+      'window.testPendingRoot = () => pendingCatalogRoot;',
+    ],
+  });
+  await rRec.window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+  rRec.window.testMenus.updateMenus();
+  const recState = rRec.window.testMenus.mounted.get(recMenu);
+  assert.equal(rRec.window.testMenus.readOnlySnapshot(recState)?.scope, null, 'snapshot scope is null while IDB is down');
+
+  // IDB comes back online with stored catalog -> storage.connect(true) runs onReconnect() -> hydrates verified owners!
+  failOpen = false;
+  await rRec.window.testStorage.connect(true);
+  dbRec.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [item1], next_cursor: null }] });
+  // Trigger another reconnect after catalog exists to prove storage.onReconnect() re-hydrates & invalidates nativeSnapshots authKey.
+  const conn1 = rRec.window.testStorage.db;
+  rRec.window.testStorage.disconnect(conn1);
+  await rRec.window.testStorage.connect(true);
+  await until(() => rRec.window.testMenus.readOnlySnapshot(recState)?.scope === scope,
+    'storage.onReconnect must re-hydrate verifiedOwners and invalidate nativeSnapshots cache for the same items array');
+
+  // 3b. handleMenuImage read-only post-pendingCatalogRoot abort check (does NOT call updateMenus or hasScopeKey after abort).
+  rRec.window.testMenus.syncReadOnlyRows(recState, true);
+  let updateCallsDuringAbort = 0, hasScopeKeyCallsDuringAbort = 0;
+  const origUpdateMenus = rRec.window.testMenus.updateMenus.bind(rRec.window.testMenus);
+  rRec.window.testMenus.updateMenus = () => { updateCallsDuringAbort += 1; return origUpdateMenus(); };
+  const origHasScopeKey = rRec.window.testStored.hasScopeKey.bind(rRec.window.testStored);
+  rRec.window.testStored.hasScopeKey = key => { hasScopeKeyCallsDuringAbort += 1; return origHasScopeKey(key); };
+  holdCatalogRo = true;
+  const roRootP = rRec.window.fetch('https://chatgpt.com/backend-api/files/library/reference-images?limit=50', { headers: authHeaders });
+  await until(() => releaseCatalogRo && rRec.window.testPendingRoot(), 'serveCatalogReadOnly did not pause');
+  const abortCtrl = new AbortController();
+  const abortedImgP = rRec.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_1', { signal: abortCtrl.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  abortCtrl.abort();
+  releaseCatalogRo();
+  await assert.rejects(abortedImgP, { name: 'AbortError' });
+  await roRootP;
+  assert.equal(updateCallsDuringAbort, 0, 'aborted read-only image request must not call updateMenus after pendingCatalogRoot');
+  assert.equal(hasScopeKeyCallsDuringAbort, 0, 'aborted read-only image request must not call hasScopeKey after pendingCatalogRoot');
+  rRec.window.testMenus.updateMenus = origUpdateMenus;
+
+  // 3c. handleMenuImage read-only post-hasScopeKey misses check (prevents stranding in readOnlyPending).
+  const key1 = JSON.stringify([scope, 'file_1']);
+  rRec.window.testStored.hasScopeKey = async key => {
+    // Simulate storedThumbnails.load(key) marking key as a miss during the microtask yield of hasScopeKey!
+    const result = true;
+    queueMicrotask(() => rRec.window.testStored.misses.add(key));
+    return result;
+  };
+  const missRes = await rRec.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_1');
+  assert.equal(await missRes.text(), 'live-ro', 'read-only fetch must fall through to network when misses.has(key) flips during await');
+  assert.equal(roMissLiveFetches, 1);
+  assert.equal(rRec.window.testReadOnlyPending.size, 0, 'must not strand request in readOnlyPending after miss');
+  rRec.window.testStored.hasScopeKey = origHasScopeKey;
+  assert.equal(rRec.window.testStored.misses.has(key1), true);
+
+  // 3d. Async read-only paintVisible .then() guard: closing/unmounting popover before storedThumbnails.load resolves must NOT paint.
+  const recSlot = new domRec.StubElement('span');
+  recSlot.setAttribute('data-leading-icon-slot', 'menu');
+  recRow.append(recSlot);
+  let releaseRoThumb = null;
+  const origRoLoad = rRec.window.testStored.load.bind(rRec.window.testStored);
+  rRec.window.testStored.load = () => new Promise(resolve => {
+    releaseRoThumb = () => resolve({ key: key1, dataUrl: 'data:image/webp;base64,ROASYNC' });
+  });
+  rRec.window.testMenus.paintVisible(recState);
+  await until(() => releaseRoThumb, 'read-only storedThumbnails.load did not pause');
+  rRec.window.testMenus.mounted.delete(recMenu);
+  releaseRoThumb();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(recMenu.querySelectorAll('[data-ref-fast-thumbnail]').length, 0,
+    'async read-only paintVisible must not paint into unmounted menu');
+  rRec.window.testStored.load = origRoLoad;
+});
+
+test('1.0.5 Storage·로더 감사 회귀: Storage 닫힌 연결/재연결 태깅·PreviewLoader 3차 재연결·permanentWriteError', async () => {
+  // End-to-end Storage.request closing-connection probe AND this.db !== db cacheReconnected tagging using upgraded mockDatabase,
+  // plus PreviewLoader.ensure 3rd-attempt cacheReconnected retry,
+  // plus ThumbnailLoader permanentWriteError surviving subsequent db1-bound and connection failures.
+  let commitBehavior = null;
+  let holdReconnCommit = false, releaseReconnCommit = null;
+  const db = mockDatabase({
+    commit: async (name, mode, conn) => {
+      if (commitBehavior === 'close-and-abort' && name === 'thumbnails' && mode === 'readwrite') {
+        commitBehavior = null;
+        conn.close();
+        throw new DOMException('Transaction aborted during close', 'AbortError');
+      }
+      if (holdReconnCommit && name === 'thumbnails' && mode === 'readwrite') {
+        holdReconnCommit = false;
+        await new Promise((_resolve, reject) => {
+          releaseReconnCommit = () => reject(new DOMException('Old db aborted', 'AbortError'));
+        });
+      }
+    },
+  });
+  const fastTimeout = (fn, ms, ...args) => setTimeout(fn, Math.min(ms || 0, 5), ...args);
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-storage-e2e',
+    indexedDB: db,
+    localStorage: stateStorage(),
+    Blob,
+    setTimeout: fastTimeout,
+    createImageBitmap: async () => ({ width: 48, height: 48, close() {} }),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [{ id: 'AccountUserId_u~ref_p1', entity_name: 'P1', entity_type: 'asset', asset_pointer: 'sediment://file_p1', thumbnail_asset_pointer: null }], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(new Blob(['img'], { type: 'image/png' }), { status: 200, headers: { 'content-type': 'image/png' } });
+    },
+    expose: [
+      'window.testStorage = storage;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testPreview = previewLoader;',
+      'window.testSession = cacheSession;',
+      'window.testTransport = () => activeTransport;',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails') && db.stores.has('previews'), 'db upgrade failed');
+
+  // 2a. End-to-end Storage.request closing-connection probe (db.close() mid-commit -> InvalidStateError probe -> disconnect).
+  const dbConn1 = await window.testStorage.connect();
+  commitBehavior = 'close-and-abort';
+  let probeErr = null;
+  try { await window.testStorage.put('thumbnails', { key: 'k-close', dataUrl: 'data:image/webp;base64,AA==' }); }
+  catch (e) { probeErr = e; }
+  assert.equal(probeErr?.cacheConnectionFailure, true, 'closing-connection probe must tag cacheConnectionFailure');
+  assert.equal(probeErr?.cacheStorageDb, dbConn1, 'closing-connection error must record closing db instance');
+  assert.equal(window.testStorage.db, null, 'closing-connection probe must disconnect db');
+  assert.equal(window.testStorage.closedDbs.has(dbConn1), true, 'closing-connection probe must record db in closedDbs');
+
+  // 2b. End-to-end Storage.request this.db !== db cacheReconnected tagging (real distinct db2 from upgraded mockDatabase).
+  const dbConn2 = await window.testStorage.connect(true);
+  assert.notEqual(dbConn2, dbConn1, 'upgraded mockDatabase must return distinct db instances per open()');
+  holdReconnCommit = true;
+  const stalePutP = window.testStorage.put('thumbnails', { key: 'k-reconn', dataUrl: 'data:image/webp;base64,BB==' });
+  await until(() => releaseReconnCommit, 'tx on dbConn2 did not pause');
+  dbConn2.onversionchange();
+  const dbConn3 = await window.testStorage.connect(true);
+  assert.notEqual(dbConn3, dbConn2, 'reconnect must open fresh dbConn3');
+  releaseReconnCommit();
+  let reconnErr = null;
+  try { await stalePutP; }
+  catch (e) { reconnErr = e; }
+  assert.equal(reconnErr?.cacheConnectionFailure, true, 'this.db !== db must tag cacheConnectionFailure');
+  assert.equal(reconnErr?.cacheReconnected, true, 'this.db !== db with active dbConn3 must tag cacheReconnected=true');
+  assert.equal(reconnErr?.cacheStorageDb, dbConn2);
+
+  // 2c. PreviewLoader.ensure 3rd-attempt cacheReconnected retry recovers without pausing!
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-p' } });
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+  const scopeP = JSON.stringify(['AccountUserId_u', 'acc-p']);
+  const pItem = { id: 'AccountUserId_u~ref_p3', entity_name: 'P3', entity_type: 'asset', asset_pointer: 'sediment://file_p3', thumbnail_asset_pointer: null };
+  const pKey = JSON.stringify([scopeP, pItem.id, pItem.asset_pointer, pItem.thumbnail_asset_pointer]);
+  let previewDlCalls = 0, previewPutFailsOnce = true;
+  const origPut = window.testStorage.put.bind(window.testStorage);
+  window.testStorage.put = (store, value) => {
+    if (previewPutFailsOnce && store === 'previews' && value.key === pKey) {
+      previewPutFailsOnce = false;
+      const err = new DOMException('Aborted on old db', 'AbortError');
+      err.cacheConnectionFailure = true;
+      err.cacheReconnected = true;
+      err.cacheStorageDb = dbConn2;
+      return Promise.reject(err);
+    }
+    return origPut(store, value);
+  };
+  window.testPreview.cache.resize = async blob => ({ blob, width: 48, height: 48 });
+  window.testPreview.load = async () => {
+    previewDlCalls += 1;
+    if (previewDlCalls <= 2) return new Response('err', { status: 503 });
+    return new Response(new Blob(['img'], { type: 'image/png' }), { status: 200, headers: { 'content-type': 'image/png' } });
+  };
+  window.testPreview.register(scopeP, pItem, window.testTransport());
+  await until(() => window.testPreview.inventory.items.get(pItem.id)?.status === 'ready',
+    'PreviewLoader.ensure 3rd-attempt cacheReconnected must recover via 1-time retry');
+  assert.equal(window.testPreview.paused, null, 'PreviewLoader.ensure 3rd-attempt cacheReconnected must not pause previewLoader');
+  assert.equal(previewDlCalls, 4, '2x 503 + 3rd attempt put-fail + 1-time reconnected retry = 4 loads');
+  window.testStorage.put = origPut;
+
+  // 2d. ThumbnailLoader permanentWriteError stays permanent across concurrent db1/db2 and quota/db1/conn failures (hitting L3647-3651)!
+  const staleDb1 = {}, staleDb2 = {};
+  window.testStorage.closedDbs.add(staleDb1);
+  window.testStorage.closedDbs.add(staleDb2);
+  // First verify two concurrent non-connection failures on DIFFERENT closed DBs promote to permanentWriteError via L3647-3651.
+  for (const f of ['file_d1', 'file_d2']) window.testLoader.visibleFiles.add(f);
+  let rejD1, rejD2, ranD1 = 0, ranD2 = 0;
+  window.testLoader.queueThumbnail(scopeP, 'file_d1', () => {
+    ranD1 += 1;
+    return new Promise((_res, rej) => { rejD1 = () => rej(Object.assign(new Error('db1 error'), { cacheStorageFailure: true, cacheConnectionFailure: false, cacheStorageDb: staleDb1 })); });
+  });
+  window.testLoader.queueThumbnail(scopeP, 'file_d2', () => {
+    ranD2 += 1;
+    return new Promise((_res, rej) => { rejD2 = () => rej(Object.assign(new Error('db2 error'), { cacheStorageFailure: true, cacheConnectionFailure: false, cacheStorageDb: staleDb2 })); });
+  });
+  await until(() => rejD1 && rejD2, 'concurrent db1/db2 downloads did not enter task.download');
+  assert.equal(ranD1, 1);
+  assert.equal(ranD2, 1);
+  rejD1();
+  await until(() => window.__referenceMenuFastStatus().cacheStorageFailed && window.testLoader.lastWriteErrorDb === staleDb1);
+  assert.equal(window.testLoader.permanentWriteError, false);
+  rejD2();
+  await until(() => window.testLoader.tasks.size === 0);
+  assert.equal(window.testLoader.permanentWriteError, true, 'concurrent distinct-DB write failure must set permanentWriteError');
+  assert.equal(window.testLoader.lastWriteErrorDb, null);
+  window.testStorage.onReconnect();
+  assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, true, 'reconnect must NOT lift distinct-DB permanentWriteError');
+
+  // Reset write-failure state cleanly via scope re-activation, then test concurrent quota + db1-bound + connection failures!
+  window.testSession.stop();
+  window.testSession.begin();
+  await until(() => window.__referenceMenuFastStatus().scopeReady && !window.__referenceMenuFastStatus().cacheStorageFailed, 'scope did not reset');
+  for (const f of ['file_quota', 'file_db1', 'file_conn']) window.testLoader.visibleFiles.add(f);
+  let rejQuota, rejDb1, rejConn;
+  let ranQuota = 0, ranDb1 = 0, ranConn = 0;
+  window.testLoader.queueThumbnail(scopeP, 'file_quota', () => {
+    ranQuota += 1;
+    return new Promise((_res, rej) => { rejQuota = () => rej(Object.assign(new DOMException('Quota exceeded', 'QuotaExceededError'), { cacheStorageFailure: true, cacheConnectionFailure: false })); });
+  });
+  window.testLoader.queueThumbnail(scopeP, 'file_db1', () => {
+    ranDb1 += 1;
+    return new Promise((_res, rej) => { rejDb1 = () => rej(Object.assign(new Error('db1 error'), { cacheStorageFailure: true, cacheConnectionFailure: false, cacheStorageDb: staleDb1 })); });
+  });
+  window.testLoader.queueThumbnail(scopeP, 'file_conn', () => {
+    ranConn += 1;
+    return new Promise((_res, rej) => { rejConn = () => rej(Object.assign(new Error('conn error'), { cacheStorageFailure: true, cacheConnectionFailure: true, cacheStorageDb: staleDb1 })); });
+  });
+  await until(() => rejQuota && rejDb1 && rejConn, 'all 3 concurrent quota/db1/conn downloads did not enter task.download');
+  assert.equal(ranQuota, 1);
+  assert.equal(ranDb1, 1);
+  assert.equal(ranConn, 1);
+  rejQuota();
+  await until(() => window.__referenceMenuFastStatus().cacheStorageFailed && window.testLoader.permanentWriteError === true);
+  rejDb1();
+  await until(() => !window.testLoader.tasks.has(JSON.stringify([scopeP, 'file_db1'])));
+  rejConn();
+  await until(() => window.testLoader.tasks.size === 0);
+  assert.equal(window.testLoader.lastWriteErrorDb, null);
+  assert.equal(window.testLoader.permanentWriteError, true, 'permanentWriteError must survive subsequent db1-bound and connection failures');
+  window.testStorage.onReconnect();
+  assert.equal(window.testLoader.permanentWriteError, true);
+  assert.equal(window.__referenceMenuFastStatus().cacheStorageFailed, true, 'reconnect must NOT lift permanent quota write failure');
+  window.testSession.stop();
+});
+
+test('1.0.5 미커버 경로 회귀: state.textObserver characterData·bootstrapCatalog next_cursor 불일치·쓰기 오류 uncached 릴리즈·releaseNativeImages 후발 병합', async () => {
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const item2 = { id: 'AccountUserId_u~refimage_2', entity_name: 'Two', entity_type: 'asset', asset_pointer: 'sediment://file_2', thumbnail_asset_pointer: null };
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const authHeaders = { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' };
+
+  // 1. Per-menu state.textObserver characterData marks dirtyRows and ignores controls/icon slots;
+  //    bootstrapCatalog next_cursor-only mismatch invalidates stale cached catalog and fetches page 2;
+  //    ThumbnailLoader write failure releases uncached pendingRequests while keeping cached ones held;
+  //    ChatGPTBridge.releaseNativeImages dedups and settles late-arriving matching() jobs (both resolve & reject).
+  const dom = createDomStub();
+  const observedObservers = [];
+  class CapturingMutationObserver {
+    constructor(cb) { this.cb = cb; this.targets = []; observedObservers.push(this); }
+    observe(target, opts) { this.targets.push({ target, opts }); }
+    disconnect() { this.disconnected = true; }
+  }
+  const db = mockDatabase();
+  let holdBootstrapOnce = true, releaseBootstrapOnce = null;
+  let page2Fetches = 0;
+  const { window } = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-uncov',
+    innerHeight: 800,
+    innerWidth: 1200,
+    document: { ...dom.document, querySelectorAll: s => dom.body.querySelectorAll(s) },
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    MutationObserver: CapturingMutationObserver,
+    indexedDB: db,
+    localStorage: stateStorage(),
+    fetch: async input => {
+      const url = new URL(typeof input === 'string' ? input : input.url);
+      if (url.pathname === '/backend-api/me') return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.pathname === '/backend-api/files/library/reference-images') {
+        if (url.searchParams.get('cursor') === 'c2') {
+          page2Fetches += 1;
+          return new Response(JSON.stringify({ items: [item2], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (holdBootstrapOnce) {
+          holdBootstrapOnce = false;
+          await new Promise(resolve => { releaseBootstrapOnce = resolve; });
+        }
+        return new Response(JSON.stringify({ items: [item1], next_cursor: 'c2' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testSession = cacheSession;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testBridge = nativeBridge;',
+      'window.testPending = pendingRequests;',
+      'window.testWaitImg = (f, s, d, sc, k, p) => waitForMenuImage(f, s, d, sc, k, p);',
+    ],
+  });
+  await until(() => db.stores.has('catalogs'), 'db upgrade failed');
+  await window.fetch('https://chatgpt.com/backend-api/me', { headers: authHeaders });
+
+  // 1a. state.textObserver characterData test.
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  const row = new dom.StubElement('div');
+  row.setAttribute('role', 'menuitem');
+  const labelSpan = new dom.StubElement('span', 'One');
+  const textNode = { nodeType: 3, nodeValue: 'One renamed', parentElement: labelSpan };
+  labelSpan.children = [textNode];
+  const slot = new dom.StubElement('span');
+  slot.setAttribute('data-leading-icon-slot', 'menu');
+  const slotText = { nodeType: 3, nodeValue: 'icon', parentElement: slot };
+  slot.children = [slotText];
+  row.append(slot, labelSpan);
+  menu.append(row);
+  dom.document.body.append(menu);
+
+  const state = window.testMenus.addSearch(menu);
+  const textObs = observedObservers.find(o => o.targets.some(t => t.target === menu && t.opts?.characterData));
+  assert.ok(textObs, 'addSearch must attach a characterData MutationObserver to menu');
+  window.testMenus.scheduled = false;
+  // Ignored targets: inside [data-ref-fast-controls] and [data-leading-icon-slot="menu"].
+  const ctrlText = { nodeType: 3, nodeValue: 'status', parentElement: state.status };
+  textObs.cb([{ target: ctrlText }, { target: slotText }]);
+  assert.equal(state.dirtyRows.size, 0, 'textObserver must ignore mutations inside controls and icon slot');
+  assert.equal(window.testMenus.scheduled, false);
+  // Real row text mutation -> marks dirtyRows and calls schedule()!
+  textObs.cb([{ target: textNode }]);
+  assert.equal(state.dirtyRows.has(row), true, 'textObserver characterData inside menuitem must mark row dirty');
+  assert.equal(window.testMenus.scheduled, true, 'textObserver characterData must trigger schedule()');
+  state.cleanup();
+  window.testMenus.mounted.delete(menu);
+
+  // 1b. bootstrapCatalog next_cursor-only mismatch invalidates stale disk catalog (same page 0 items, next_cursor: null vs 'c2').
+  window.testSession.begin();
+  await until(() => releaseBootstrapOnce, 'bootstrap did not pause');
+  // Seed IDB while bootstrap is awaiting page 1 with cleanReference(item1) so page-0 items match byte-for-byte
+  // and ONLY next_cursor (null vs 'c2') triggers invalidation.
+  const cleanedItem1 = cleanReference(item1);
+  assert.equal(JSON.stringify([cleanedItem1]), JSON.stringify([item1].map(cleanReference)));
+  db.stores.get('catalogs').set(scope, { key: scope, savedAt: Date.now(), identity: 'user-1', provisional: false, pages: [{ items: [cleanedItem1], next_cursor: null }] });
+  releaseBootstrapOnce();
+  await until(() => page2Fetches === 1 && db.stores.get('catalogs').get(scope)?.pages?.length === 2,
+    'next_cursor-only mismatch in bootstrapCatalog must invalidate stale cache and collect page 2');
+
+  // 1c. ThumbnailLoader write failure releases other uncached pendingRequests while keeping cached ones held.
+  const holdMenu = new dom.StubElement('div');
+  holdMenu.setAttribute('role', 'menu');
+  const holdRow = new dom.StubElement('div', 'Hold');
+  holdRow.setAttribute('role', 'menuitem');
+  holdMenu.append(holdRow);
+  dom.document.body.append(holdMenu);
+  const holdState = window.testMenus.addSearch(holdMenu);
+  for (const f of ['file_uncached', 'file_cached', 'file_dedup', 'file_dedup_err']) {
+    holdState.rowsByFile.set(f, new Set([holdRow]));
+  }
+  let uncachedReleaseCalls = 0, cachedReleaseCalls = 0;
+  const uncachedP = window.testWaitImg('file_uncached', undefined, null, scope, 'metadata', async () => {
+    uncachedReleaseCalls += 1;
+    return new Response('uncached-ok', { status: 200 });
+  });
+  const uncachedJob = [...window.testPending].find(j => j.file === 'file_uncached');
+  uncachedJob.checking = true; // Simulate an in-flight metadata wait before write failure hits.
+  const cachedP = window.testWaitImg('file_cached', undefined, null, scope, 'metadata', async () => {
+    cachedReleaseCalls += 1;
+    return new Response('cached-ok', { status: 200 });
+  });
+  cachedP.catch(() => {});
+  const cachedJob = [...window.testPending].find(j => j.file === 'file_cached');
+  cachedJob.checking = true;
+  cachedJob.cachedKey = JSON.stringify([scope, 'file_cached']);
+  window.testLoader.queueThumbnail(scope, 'file_fail_write', () => {
+    throw Object.assign(new DOMException('Quota exceeded', 'QuotaExceededError'), { cacheStorageFailure: true, cacheConnectionFailure: false });
+  });
+  const uncachedRes = await uncachedP;
+  assert.equal(await uncachedRes.text(), 'uncached-ok', 'write failure must release uncached pendingRequests');
+  assert.equal(uncachedReleaseCalls, 1);
+  assert.equal(cachedReleaseCalls, 0, 'write failure must NOT release already-cached pendingRequests');
+  cachedJob.cancel();
+
+  // 1d. ChatGPTBridge.releaseNativeImages late-arriving matching() dedup (resolve AND reject paths).
+  let execCalls = 0, releaseExec = null;
+  const dedupExec = () => {
+    execCalls += 1;
+    return new Promise(resolve => { releaseExec = () => resolve(new Response('shared-body', { status: 200 })); });
+  };
+  const jobA = window.testWaitImg('file_dedup', undefined, dedupExec, scope, 'image');
+  for (const j of window.testPending) if (j.file === 'file_dedup') j.checking = true;
+  window.testBridge.releaseNativeImages(scope, 'file_dedup');
+  await until(() => releaseExec, 'first releaseNativeImages did not start');
+  const jobB = window.testWaitImg('file_dedup', undefined, dedupExec, scope, 'image');
+  for (const j of window.testPending) if (j.file === 'file_dedup') j.checking = true;
+  window.testBridge.releaseNativeImages(scope, 'file_dedup'); // Deduped by selectedRequests!
+  assert.equal(execCalls, 1, 'releaseNativeImages must deduplicate concurrent release calls for same scope/file');
+  releaseExec();
+  const [resA, resB] = await Promise.all([jobA, jobB]);
+  assert.equal(await resA.text(), 'shared-body', 'initial job must receive released response');
+  assert.equal(await resB.text(), 'shared-body', 'late-arriving matching() job must also receive cloned response');
+
+  // Error path for late-arriving matching() dedup.
+  let errExecCalls = 0, rejectExec = null;
+  const errExec = () => {
+    errExecCalls += 1;
+    return new Promise((_resolve, reject) => { rejectExec = () => reject(new Error('network boom')); });
+  };
+  const errJobA = window.testWaitImg('file_dedup_err', undefined, errExec, scope, 'image');
+  for (const j of window.testPending) if (j.file === 'file_dedup_err') j.checking = true;
+  window.testBridge.releaseNativeImages(scope, 'file_dedup_err');
+  await until(() => rejectExec, 'error releaseNativeImages did not start');
+  const errJobB = window.testWaitImg('file_dedup_err', undefined, errExec, scope, 'image');
+  for (const j of window.testPending) if (j.file === 'file_dedup_err') j.checking = true;
+  window.testBridge.releaseNativeImages(scope, 'file_dedup_err');
+  assert.equal(errExecCalls, 1);
+  rejectExec();
+  await assert.rejects(errJobA, /network boom/);
+  await assert.rejects(errJobB, /network boom/);
+  holdState.cleanup();
+  window.testMenus.mounted.delete(holdMenu);
+  window.testSession.stop();
+});
+
+test('1.0.5 버그 수정: ChatCacheSession 시작 중 토큰 회전·failedStart.auth·cacheSession.start 최신 헤더 및 startTask 미스→저장 job.cachedKey', async () => {
+  // 1a. ChatCacheSession: rotation before microtask captures actual auth in failedStart; rotation mid-start triggers bounded 1-shot retry.
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  const startedAuths = [];
+  let releaseFirst = null;
+  let failAll = false;
+  const session = new ChatCacheSession({
+    storage: stateStorage(),
+    start: async context => {
+      startedAuths.push(context.authorization);
+      if (failAll) throw new Error('boom');
+      if (startedAuths.length === 1) {
+        await new Promise((_resolve, reject) => { releaseFirst = () => reject(new Error('stale token')); });
+      }
+    },
+    cancel: () => {},
+  });
+  session.route('https://chatgpt.com/c/chat-rot');
+  session.begin();
+  // Rotate synchronously BEFORE microtask executes -> microtask starts with tok-2 and records tok-2 if failed.
+  failAll = true;
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-1', headers: new Headers({ Authorization: 'Bearer tok-1' }) });
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-2', headers: new Headers({ Authorization: 'Bearer tok-2' }) });
+  await flush();
+  assert.deepEqual(startedAuths, ['Bearer tok-2'], 'microtask must start with latest rotated context');
+  assert.equal(session.failedStart?.auth, 'Bearer tok-2', 'failedStart.auth must match the token actually attempted');
+  assert.equal(session.running, false);
+  // Repeating tok-2 must stay suppressed (not bypassed by stale tok-1 snapshot).
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-2', headers: new Headers({ Authorization: 'Bearer tok-2' }) });
+  await flush();
+  assert.deepEqual(startedAuths, ['Bearer tok-2'], 'same failed token must not retry');
+
+  // Now test mid-start rotation: start begins with tok-3, tok-4 arrives while start awaits, tok-3 fails -> auto-retries with tok-4!
+  startedAuths.length = 0;
+  failAll = false;
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-3', headers: new Headers({ Authorization: 'Bearer tok-3' }) });
+  await until(() => releaseFirst, 'first mid-start attempt did not begin');
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-4', headers: new Headers({ Authorization: 'Bearer tok-4' }) });
+  releaseFirst();
+  await flush();
+  assert.deepEqual(startedAuths, ['Bearer tok-3', 'Bearer tok-4'], 'mid-start token rotation must auto-retry once with rotated token');
+  assert.equal(session.running, true, 'retried session with rotated token must remain running');
+
+  // Bounded retry: if rotated tok-5 ALSO fails without another rotation, must terminate cleanly.
+  session.suspend();
+  startedAuths.length = 0;
+  failAll = true;
+  session.credentials({ key: 'k1', authorization: 'Bearer tok-5', headers: new Headers({ Authorization: 'Bearer tok-5' }) });
+  await flush();
+  assert.deepEqual(startedAuths, ['Bearer tok-5']);
+  assert.equal(session.running, false);
+
+  // 1b. Runtime cacheSession.start 1-shot retry sends latest rotated requestContext.headers.
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'One', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  let releaseMe2;
+  const rt3Auths = [];
+  const db3 = mockDatabase();
+  const rt3 = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-retry-hdr3',
+    indexedDB: db3,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      if (url.endsWith('/backend-api/me')) {
+        if (headers.get('Authorization') === 'Bearer tok-2') await new Promise(resolve => { releaseMe2 = resolve; });
+        return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      if (new URL(url).pathname === '/backend-api/files/library/reference-images') {
+        rt3Auths.push(headers.get('Authorization'));
+        return new Response(JSON.stringify({ items: [item1], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    },
+    expose: ['window.testSession = cacheSession;'],
+  });
+  await until(() => db3.stores.has('catalogs'), 'db3 upgrade failed');
+  await rt3.window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-1', 'ChatGPT-Account-ID': 'acc-1' } });
+  const slowMe = rt3.window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok-2', 'ChatGPT-Account-ID': 'acc-1' } });
+  await until(() => releaseMe2, 'slow /me tok-2 not started');
+  rt3.window.testSession.begin();
+  await new Promise(resolve => setImmediate(resolve));
+  // Now /me resolves with tok-2 while cacheSession.start's first list fetch (tok-1) was waiting on identityPromise!
+  releaseMe2();
+  await slowMe;
+  await until(() => rt3.window.__referenceMenuFastStatus().scopeReady, '1-shot retry with rotated token did not activate scope');
+  assert.deepEqual(rt3Auths, ['Bearer tok-1', 'Bearer tok-2'], 'cacheSession.start 1-shot retry must use rotated requestContext headers');
+  rt3.window.testSession.stop();
+
+  // 1c. ThumbnailLoader.startTask miss->save stamps job.cachedKey on remaining metadata/localOnly pending jobs.
+  const dom = createDomStub({ hidden: true });
+  const origCreate = dom.document.createElement.bind(dom.document);
+  dom.document.createElement = tag => {
+    const el = origCreate(tag);
+    if (tag === 'canvas') {
+      el.getContext = () => ({ drawImage() {} });
+      el.toDataURL = () => 'data:image/webp;base64,U0FWRUQ=';
+    }
+    return el;
+  };
+  const dbMiss = mockDatabase();
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  let metaReleaseCalls = 0;
+  const rtMiss = loadRuntime({
+    href: 'https://chatgpt.com/c/chat-miss-save',
+    document: dom.document,
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    innerHeight: 1000,
+    indexedDB: dbMiss,
+    Blob,
+    createImageBitmap: async () => ({ width: 48, height: 48, close() {} }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async () => new Response('{}', { headers: { 'Content-Type': 'application/json' } }),
+    expose: [
+      'window.testSetScope = s => { setScope(s); activeTransport = { scope: s, identity: "u1", api: {} }; };',
+      'window.testMenus = menuController;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testPending = pendingRequests;',
+      'window.testInventory = inventory;',
+      'window.testWaitImg = (...a) => waitForMenuImage(...a);',
+    ],
+  });
+  await until(() => dbMiss.stores.has('thumbnails'), 'dbMiss upgrade failed');
+  rtMiss.window.testSetScope(scope);
+  const missMenu = new dom.StubElement('div');
+  const missRow = new dom.StubElement('div');
+  missMenu.append(missRow);
+  dom.body.append(missMenu);
+  const missState = rtMiss.window.testMenus.addSearch(missMenu);
+  missState.rowsByFile.set('file_1', new Set([missRow]));
+  rtMiss.window.testInventory.register([item1]);
+  const metaP = rtMiss.window.testWaitImg('file_1', undefined, null, scope, 'metadata', async () => {
+    metaReleaseCalls += 1;
+    return new Response(JSON.stringify({ download_url: 'https://example.invalid/a' }), { status: 200 });
+  });
+  const metaJob = [...rtMiss.window.testPending.getByFile('file_1')][0];
+  metaJob.checking = true; // Already checked by pumpImages before miss->save finishes.
+  const key1 = JSON.stringify([scope, 'file_1']);
+  rtMiss.window.testLoader.queueThumbnail(scope, 'file_1', async () =>
+    new Response(new Blob(['png'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } }));
+  await until(() => rtMiss.window.testLoader.completed.has(key1), 'miss->save task did not complete');
+  assert.equal(metaJob.cachedKey, key1, 'miss->save must stamp job.cachedKey on remaining pending metadata job');
+
+  // Later storage write failure on another file must NOT release this already-cached metadata job.
+  rtMiss.window.testLoader.queueThumbnail(scope, 'file_fail', () => {
+    throw Object.assign(new DOMException('Quota', 'QuotaExceededError'), { cacheStorageFailure: true, cacheConnectionFailure: false });
+  });
+  await until(() => rtMiss.window.__referenceMenuFastStatus().cacheStorageFailed, 'write failure not recorded');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(metaReleaseCalls, 0, 'write failure must not release miss->save cached metadata job');
+
+  // Subsequent invalidateCorrupt without referenceSources must match job.cachedKey, reset checking=false, re-add to unchecked, and release via pumpImages!
+  rtMiss.window.testLoader.sources.delete('file_1');
+  rtMiss.window.testLoader.invalidateCorrupt(key1, { readOnly: false });
+  assert.equal(metaJob.cachedKey, null);
+  assert.equal(metaJob.checking, false);
+  assert.equal(rtMiss.window.testPending.unchecked.has(metaJob), true, 'invalidateCorrupt must re-add reset job to unchecked');
+  const metaRes = await metaP;
+  assert.equal(metaRes.ok, true, 'pumpImages must release invalidated metadata job instead of deadlocking');
+  assert.equal(metaReleaseCalls, 1);
+});
+
+test('1.0.5 성능: PreviewLoader 일괄 preloadScope·scopeKeyRange·writeCount 프룬 가드 및 레거시 마이그레이션 background=true', async () => {
+  // 1. scopeKeyRange exact bounds when IDBKeyRange is defined, and undefined fallback when absent.
+  assert.equal(scopeKeyRange('scope-a'), undefined, 'without global IDBKeyRange, scopeKeyRange returns undefined');
+  const origIDBKeyRange = globalThis.IDBKeyRange;
+  try {
+    globalThis.IDBKeyRange = { bound: (lower, upper, lowerOpen, upperOpen) => ({ lower, upper, lowerOpen, upperOpen }) };
+    const r = scopeKeyRange('scope-a');
+    assert.deepEqual(r, { lower: '["scope-a","', upper: '["scope-a",#', lowerOpen: false, upperOpen: true });
+    const kMatch = JSON.stringify(['scope-a', 'id1', 'sediment://file_1', null]);
+    const kOther = JSON.stringify(['scope-b', 'id1', 'sediment://file_1', null]);
+    assert.equal(kMatch >= r.lower && kMatch < r.upper, true);
+    assert.equal(kOther >= r.lower && kOther < r.upper, false);
+  } finally {
+    if (origIDBKeyRange === undefined) delete globalThis.IDBKeyRange;
+    else globalThis.IDBKeyRange = origIDBKeyRange;
+  }
+
+  // 2. Bulk preloadScope filters scope, identity, validPreview, processedPreview; warm-start runs 0 storage.get & 0 prune() on 0 writes!
+  let loads = 0, getCalls = 0, pruneCalls = 0;
+  const h = previewLoaderHarness({
+    identity: () => 'user-1',
+    load: async () => { loads += 1; return new Response('fresh', { headers: { 'Content-Type': 'image/png' } }); },
+  });
+  await until(() => h.database.stores.has('previews'), 'previews store not ready');
+  const now = Date.now();
+  const proc = `fit-${CONFIG.hoverMaxWidth}x${CONFIG.hoverMaxHeight}-medium-v1`;
+  const mkRec = (name, overrides = {}) => ({
+    key: h.key(name, overrides.scope || 'scope-a'),
+    scope: overrides.scope || 'scope-a',
+    identity: 'user-1',
+    savedAt: now,
+    accessedAt: now,
+    blob: new Blob(['img'], { type: 'image/webp' }),
+    width: 100,
+    height: 100,
+    processing: proc,
+    ...overrides,
+  });
+  const store = h.database.stores.get('previews');
+  store.set(h.key('p1'), mkRec('p1'));
+  store.set(h.key('p2'), mkRec('p2'));
+  store.set(h.key('p3'), mkRec('p3'));
+  store.set(h.key('wrongId'), mkRec('wrongId', { identity: 'user-other' }));
+  store.set(h.key('legacy'), mkRec('legacy', { processing: undefined, width: undefined, height: undefined }));
+  store.set(h.key('otherScope', 'scope-b'), mkRec('otherScope', { scope: 'scope-b' }));
+
+  const origGet = h.cache.storage.get.bind(h.cache.storage);
+  h.cache.storage.get = (...args) => { getCalls += 1; return origGet(...args); };
+  const origPrune = h.cache.prune.bind(h.cache);
+  h.cache.prune = (...args) => { pruneCalls += 1; return origPrune(...args); };
+
+  await h.loader.preloadScope('scope-a');
+  assert.equal(h.loader.readyKeys.has(h.key('p1')), true);
+  assert.equal(h.loader.readyKeys.has(h.key('p2')), true);
+  assert.equal(h.loader.readyKeys.has(h.key('p3')), true);
+  assert.equal(h.loader.readyKeys.has(h.key('wrongId')), false, 'mismatched identity must not preload');
+  assert.equal(h.loader.readyKeys.has(h.key('legacy')), false, 'unprocessed legacy record must not preload');
+  assert.equal(h.loader.readyKeys.has(h.key('otherScope', 'scope-b')), false, 'other scope must not preload');
+
+  const items = ['p1', 'p2', 'p3'].map(ref);
+  h.loader.registerMany('scope-a', items, h.transport);
+  h.loader.finish('scope-a', items);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.loader.inventory.summary().complete, true, 'preloaded items must be immediately ready');
+  assert.equal(getCalls, 0, 'warm-start preloaded previews must execute 0 individual storage.get calls');
+  assert.equal(loads, 0, 'warm-start preloaded previews must execute 0 network loads');
+  assert.equal(pruneCalls, 0, 'finish() with writeCount === 0 must not run prune()');
+
+  // Legacy migration via read() passes background=true so protected keys do NOT trigger full-store pruneNow per item.
+  const origPruneNow = h.cache.pruneNow.bind(h.cache);
+  let pruneNowCalls = 0;
+  h.cache.pruneNow = (...args) => { pruneNowCalls += 1; return origPruneNow(...args); };
+  h.cache.protectedKeys.add(h.key('legacy'));
+  const migrated = await h.cache.read(h.key('legacy'));
+  await migrated.committed;
+  assert.equal(pruneNowCalls, 0, 'legacy preview migration for protected key must pass background=true and avoid per-item pruneNow');
+
+  // Deleting a preloaded key clears it from readyKeys via cache.onRemoved.
+  h.cache.delete(h.key('p1'));
+  assert.equal(h.loader.readyKeys.has(h.key('p1')), false, 'removed() must clear deleted key from readyKeys');
+
+  // Writing a genuinely new preview increments writeCount and prunes ONCE when completed.
+  const newItem = ref('brandnew');
+  h.loader.registerMany('scope-a', [...items, newItem], h.transport);
+  h.loader.finish('scope-a', [...items, newItem]);
+  await until(() => h.loader.inventory.summary().complete, 'new preview did not finish');
+  assert.equal(loads >= 1, true);
+  assert.equal(pruneCalls, 1, 'exactly one prune() should run after new disk writes commit');
+  assert.equal(h.loader.writeCount, 0, 'writeCount must reset to 0 after pruning');
+
+  // 3. preloadScope settling AFTER registerMany cancels unstarted tasks and clears pendingQueue.
+  h.loader.reset();
+  assert.equal(h.loader.readyKeys.size, 0);
+  const blocker = new DownloadQueue(1, 1);
+  let releaseBlocker;
+  const blockedP = blocker.run(() => new Promise(resolve => { releaseBlocker = resolve; }), undefined, () => false);
+  const loader2 = new PreviewLoader({ cache: h.cache, queue: blocker, load: async () => { loads += 1; return new Response('x', { headers: { 'Content-Type': 'image/png' } }); }, scope: h.cacheOptions.scope });
+  loader2.registerMany('scope-a', items, h.transport);
+  assert.ok(loader2.tasks.size > 0, 'unstarted tasks queued while blocker holds background slot');
+  await loader2.preloadScope('scope-a');
+  assert.equal(loader2.inventory.summary().ready, 3, 'late preloadScope must mark already-registered entries ready');
+  assert.equal(loader2.pendingQueue.size, 0, 'late preloadScope must drain pendingQueue');
+  assert.equal(loader2.tasks.size, 0, 'late preloadScope must abort unstarted non-wanted tasks');
+  releaseBlocker();
+  await blockedP;
+  loader2.reset();
+  h.loader.reset();
+  h.cache.clear();
+});
+
+test('1.0.5 성능: SharedImages.has·DownloadQueue 숫자 우선순위 티어 및 보이는 행 스크롤 0% 중복 다운로드', async () => {
+  // 1. SharedImages.has() reflects in-flight, retained, expired, and failed states.
+  let now = 1000;
+  const shared = new SharedImages({ limit: 4, maxBytes: 1024, lifetime: 50, now: () => now });
+  let releaseInflight;
+  const inflightP = shared.get('k-in', () => new Promise(resolve => {
+    releaseInflight = () => resolve(new Response('ok', { headers: { 'Content-Type': 'image/png' } }));
+  }));
+  await until(() => releaseInflight, 'shared inflight load did not start');
+  assert.equal(shared.has('k-in'), true, 'in-flight key must report has() === true');
+  releaseInflight();
+  await inflightP;
+  assert.equal(shared.has('k-in'), true, 'retained key before TTL must report has() === true');
+  now += 60;
+  assert.equal(shared.has('k-in'), false, 'expired key must report has() === false even before timer fires');
+  shared.clear();
+
+  // 2. DownloadQueue numeric priority tiers: 4 > 3 > 2 > 1 > 0 > -1; priority <= 0 never bypasses backgroundLimit!
+  const q = new DownloadQueue(2, 1);
+  const order = [];
+  let relBg, relFg;
+  const pBgHold = q.run(() => new Promise(resolve => { relBg = resolve; }), undefined, () => -1);
+  const pFgHold = q.run(() => new Promise(resolve => { relFg = resolve; }), undefined, () => 2);
+  await until(() => relBg && relFg, 'initial queue holds did not start');
+  const pBgNorm = q.run(() => { order.push('bg-norm'); }, undefined, () => -1);
+  const pBgShared = q.run(() => { order.push('bg-shared'); }, undefined, () => 0);
+  const pVisPrev = q.run(() => { order.push('vis-prev'); }, undefined, () => 1);
+  const pVisThumb = q.run(() => { order.push('vis-thumb'); }, undefined, () => 2);
+  const pSharedFg = q.run(() => { order.push('shared-fg'); }, undefined, () => 3);
+  const pWanted = q.run(() => { order.push('wanted'); }, undefined, () => 4);
+  // Release foreground slot: all foreground tiers (4, 3, 2, 1) run in descending order; background (0, -1) MUST NOT run while pBgHold holds the 1 background slot!
+  relFg();
+  await Promise.all([pFgHold, pWanted, pSharedFg, pVisThumb, pVisPrev]);
+  assert.deepEqual(order, ['wanted', 'shared-fg', 'vis-thumb', 'vis-prev'], 'foreground tiers must drain strictly 4 > 3 > 2 > 1');
+  assert.equal(q.activeBackground, 1, 'background jobs must not bypass backgroundLimit even when foreground slot is free');
+  relBg();
+  await Promise.all([pBgHold, pBgShared, pBgNorm]);
+  assert.deepEqual(order, ['wanted', 'shared-fg', 'vis-thumb', 'vis-prev', 'bg-shared', 'bg-norm'],
+    'SharedImages-hit background (0) must run before normal background (-1)');
+
+  // 3. Visible-scroll simulation: 12 visible uncached rows with limit=4 SharedImages -> 12 downloads (0% duplicates) & thumbnails start first!
+  const scrollQueue = new DownloadQueue(4, 2);
+  const scrollShared = new SharedImages({ limit: 4, lifetime: 3000 });
+  const h = diskPreviewHarness();
+  let networkCalls = 0;
+  const startLog = [];
+  const loadImage = (reference, transport, signal) => {
+    const k = JSON.stringify([transport.scope, `file_${reference.id}`]);
+    return scrollShared.get(k, async () => {
+      networkCalls += 1;
+      await new Promise(resolve => setTimeout(resolve, 2));
+      return new Response(new Blob(['imgdata'], { type: 'image/png' }), { status: 200, headers: { 'Content-Type': 'image/png' } });
+    }, signal);
+  };
+  const previewLoader = new PreviewLoader({
+    cache: h.cache,
+    queue: scrollQueue,
+    load: (reference, transport, signal) => {
+      startLog.push(`preview:${reference.id}`);
+      return loadImage(reference, transport, signal);
+    },
+    scope: h.cacheOptions.scope,
+    hasShared: key => scrollShared.has(key),
+  });
+  const items = Array.from({ length: 12 }, (_, i) => ref(`v${i}`));
+  const transport = { scope: 'scope-a' };
+  // Queue visible thumbnails FIRST (matching pumpImages order: pumpQueue before setVisible).
+  const thumbPromises = items.map(item => {
+    const k = JSON.stringify(['scope-a', `file_${item.id}`]);
+    return scrollQueue.run(async () => {
+      startLog.push(`thumb:${item.id}`);
+      const res = await loadImage(item, transport);
+      await res.blob();
+    }, undefined, () => (scrollShared.has(k) ? 3 : 2));
+  });
+  previewLoader.setVisible(items.map(i => i.id));
+  previewLoader.registerMany('scope-a', items, transport);
+  previewLoader.finish('scope-a', items);
+  await Promise.all(thumbPromises);
+  await until(() => previewLoader.inventory.summary().complete, 'visible previews did not complete');
+  assert.equal(networkCalls, 12, '12 visible rows must perform 12 unique network downloads (0% duplicate full-res fetches)');
+  assert.deepEqual(startLog.slice(0, 4), ['thumb:v0', 'thumb:v1', 'thumb:v2', 'thumb:v3'], 'visible thumbnails must start ahead of hover previews');
+  assert.ok(startLog.some(entry => entry.startsWith('preview:')), 'startLog must also record preview starts');
+
+  // 4. preloadScope must NOT resurrect a preview deleted/pruned while getAll(range) was in-flight.
+  const delItem = ref('del_preload');
+  const delKey = JSON.stringify(['scope-a', delItem.id, delItem.asset_pointer, delItem.thumbnail_asset_pointer]);
+  let releasePreloadRead;
+  const origCacheReq = h.cache.storage.request.bind(h.cache.storage);
+  const delRecord = { key: delKey, scope: 'scope-a', identity: 'user-a', savedAt: Date.now(), accessedAt: Date.now(), processing: 'fit-480x340-medium-v1', width: 200, height: 200, blob: new Blob(['x'], { type: 'image/webp' }) };
+  h.cache.storage.request = (store, mode, action) => {
+    if (store === 'previews' && mode === 'readonly') {
+      return new Promise(resolve => { releasePreloadRead = () => resolve([delRecord]); });
+    }
+    return origCacheReq(store, mode, action);
+  };
+  const delLoader = new PreviewLoader({ cache: h.cache, queue: new DownloadQueue(2, 1), load: loadImage, scope: () => 'scope-a' });
+  h.cache.onRemoved = keys => delLoader.removed(keys);
+  delLoader.registerMany('scope-a', [delItem], { scope: 'scope-a' });
+  const preloadP = delLoader.preloadScope('scope-a');
+  await until(() => releasePreloadRead, 'preloadScope did not pause');
+  h.cache.delete(delKey);
+  releasePreloadRead();
+  await preloadP;
+  assert.equal(delLoader.readyKeys.has(delKey), false, 'preloadScope must not resurrect a concurrently deleted preview into readyKeys');
+  assert.notEqual(delLoader.inventory.items.get(delItem.id)?.status, 'ready', 'concurrently deleted preview must not be marked ready by stale preloadScope');
+  delLoader.reset();
+  scrollShared.clear();
+  previewLoader.reset();
+  h.cache.clear();
+});
+
+test('1.0.5 성능: IndexedPendingSet·handleMenuImage 빠른 경로·rowMetaCache·syncReadOnlyRows·dirtyRows 필터', async () => {
+  // 1. IndexedPendingSet preserves Set interface while indexing byFile and unchecked.
+  const set = new IndexedPendingSet();
+  const j1 = { file: 'f1', checking: false, settled: false };
+  const j2 = { file: 'f1', checking: true, settled: false };
+  const j3 = { file: 'f2', checking: false, settled: false };
+  set.add(j1); set.add(j2); set.add(j3);
+  assert.equal(set.size, 3);
+  assert.equal(set.getByFile('f1').size, 2);
+  assert.equal(set.unchecked.has(j1), true);
+  assert.equal(set.unchecked.has(j2), false, 'already-checking job must not enter unchecked');
+  set.delete(j1);
+  assert.equal(set.getByFile('f1').size, 1);
+  assert.equal(set.unchecked.has(j1), false);
+  set.delete(j2);
+  assert.equal(set.byFile.has('f1'), false, 'empty file bucket must be removed');
+  set.clear();
+  assert.equal(set.size, 0);
+  assert.equal(set.byFile.size, 0);
+  assert.equal(set.unchecked.size, 0);
+
+  // 2. Runtime tests for handleMenuImage fast path, rowMetaCache, syncReadOnlyRows hoisting/readOnlySynced, and dirtyRows filter.
+  const dom = createDomStub({
+    hidden: true,
+    selectors: sel => (sel === '[role="menu"]' ? [menu] : []),
+  });
+  dom.document.head = new dom.StubElement('head');
+  const db = mockDatabase();
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const item1 = { id: 'AccountUserId_u~refimage_1', entity_name: 'Alpha', entity_type: 'asset', asset_pointer: 'sediment://file_1', thumbnail_asset_pointer: null };
+  const item2 = { id: 'AccountUserId_u~refimage_2', entity_name: 'Beta', entity_type: 'asset', asset_pointer: 'sediment://file_2', thumbnail_asset_pointer: null };
+  let observerCallback = null;
+  class CapturingMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe(target) { if (target === dom.body) observerCallback = this.cb; }
+    disconnect() {}
+  }
+  const menu = new dom.StubElement('div');
+  menu.setAttribute('role', 'menu');
+  let row2FiberHops = 0;
+  const providerFiber = {
+    memoizedProps: { cacheKey: 'ck', onRecreate: () => true, items: [] },
+    return: null,
+  };
+  const makeRow = (id, name, countHop = false) => {
+    const row = new dom.StubElement('div', name);
+    row.setAttribute('role', 'menuitem');
+    const fiber = { key: id };
+    Object.defineProperty(fiber, 'return', {
+      enumerable: true,
+      get() { if (countHop) row2FiberHops += 1; return providerFiber; },
+    });
+    row.__reactFiber$t = fiber;
+    return row;
+  };
+  const row1 = makeRow(item1.id, 'Alpha', false);
+  const row2 = makeRow(item2.id, 'Beta', true);
+  menu.append(row1, row2);
+  dom.body.append(menu);
+
+  let menuQueryCount = 0;
+  const origQsa = menu.querySelectorAll.bind(menu);
+  menu.querySelectorAll = sel => {
+    if (sel === '[role="menuitem"]') menuQueryCount += 1;
+    return origQsa(sel);
+  };
+
+  const rt = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-perf',
+    document: dom.document,
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    URLSearchParams,
+    innerHeight: 1000,
+    indexedDB: db,
+    MutationObserver: CapturingMutationObserver,
+    Blob,
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async input => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/backend-api/me')) return new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } });
+      if (url.startsWith('https://chatgpt.com/backend-api/files/library/reference-images')) {
+        return new Response(JSON.stringify({ items: [item1, item2], next_cursor: null }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('img', { status: 200, headers: { 'Content-Type': 'image/png' } });
+    },
+    expose: [
+      'window.testMenus = menuController;',
+      'window.testSession = cacheSession;',
+      'window.testPending = pendingRequests;',
+      'window.testRoPending = readOnlyPending;',
+      'window.testThumbMemory = thumbnailMemory;',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails'), 'db upgrade failed');
+  await rt.window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-1' } });
+  rt.window.testMenus.updateMenus();
+  const state = rt.window.testMenus.mounted.get(menu);
+  assert.ok(state, 'menu did not mount');
+
+  // 2a. rowMetaCache: repeat updateMenus performs 0 fiber parent hops on non-probe rows when rows are unchanged, and re-walks on dirtyRows.
+  const hopsAfterOpen = row2FiberHops;
+  assert.ok(hopsAfterOpen > 0, 'initial open walks row2 fiber');
+  rt.window.testMenus.updateMenus();
+  rt.window.testMenus.updateMenus();
+  assert.equal(row2FiberHops, hopsAfterOpen, 'rowMetaCache must prevent repeated fiber walks on unchanged rows');
+  state.dirtyRows.add(row2);
+  rt.window.testMenus.updateMenus();
+  assert.ok(row2FiberHops > hopsAfterOpen, 'dirtyRows must invalidate rowMetaCache for that row');
+
+  // 2b. syncReadOnlyRows: with snapshot === null, readOnlySynced prevents rebuilding every frame, and snapshot is hoisted (1 readOnlySnapshot call per sync).
+  let snapshotCalls = 0, rowRefCalls = 0;
+  const origSnap = rt.window.testMenus.readOnlySnapshot.bind(rt.window.testMenus);
+  const origRowRef = rt.window.testMenus.rowReference.bind(rt.window.testMenus);
+  rt.window.testMenus.readOnlySnapshot = s => { snapshotCalls += 1; return origSnap(s); };
+  rt.window.testMenus.rowReference = (...args) => { rowRefCalls += 1; return origRowRef(...args); };
+  state.readOnlySynced = false;
+  assert.equal(rt.window.testMenus.syncReadOnlyRows(state, false), true);
+  assert.equal(snapshotCalls, 1, 'syncReadOnlyRows must call readOnlySnapshot once (hoisted), not once per row');
+  assert.equal(state.readOnlySynced, true);
+  const rowRefsAfterFirst = rowRefCalls;
+  assert.ok(rowRefsAfterFirst >= 2, 'initial syncReadOnlyRows must bind rows');
+  assert.equal(rt.window.testMenus.syncReadOnlyRows(state, false), false, 'second syncReadOnlyRows with unchanged snapshot must short-circuit');
+  assert.equal(rowRefCalls, rowRefsAfterFirst, 'second syncReadOnlyRows must skip per-row rowReference rebuild');
+  // Out-of-band syncReadOnlyRows change sets pendingAuditNeeded so next updateMenus cancels orphaned readOnlyPending jobs.
+  let roCancelled = false;
+  const orphanRoJob = { file: 'file_dropped_ro', cancel() { roCancelled = true; rt.window.testRoPending.delete(this); } };
+  rt.window.testRoPending.add(orphanRoJob);
+  rt.window.testMenus.syncReadOnlyRows(state, true);
+  rt.window.testMenus.updateMenus();
+  assert.equal(roCancelled, true, 'out-of-band syncReadOnlyRows must trigger orphan readOnlyPending cancellation in updateMenus');
+  rt.window.testMenus.readOnlySnapshot = origSnap;
+  rt.window.testMenus.rowReference = origRowRef;
+
+  // 2c. MutationObserver dirtyRows filter: aria-selected / aria-current / data-state do NOT dirty rows; aria-label and childList DO.
+  assert.ok(observerCallback, 'body MutationObserver not installed');
+  state.dirtyRows.clear();
+  observerCallback([
+    { type: 'attributes', attributeName: 'aria-selected', target: row1 },
+    { type: 'attributes', attributeName: 'aria-current', target: row1 },
+    { type: 'attributes', attributeName: 'data-state', target: row2 },
+  ]);
+  assert.equal(state.dirtyRows.size, 0, 'hover/highlight attribute mutations must not add rows to dirtyRows');
+  observerCallback([{ type: 'attributes', attributeName: 'aria-label', target: row1 }]);
+  assert.equal(state.dirtyRows.has(row1), true, 'aria-label mutation must dirty row');
+  state.dirtyRows.clear();
+  observerCallback([{ type: 'childList', target: row2 }]);
+  assert.equal(state.dirtyRows.has(row2), true, 'childList mutation must dirty row');
+  state.dirtyRows.clear();
+
+  // 2d. handleMenuImage fast path skips menusNeedSync querySelectorAll when clean and row already indexed!
+  rt.window.testSession.begin();
+  await until(() => rt.window.__referenceMenuFastStatus().scopeReady, 'scope did not activate');
+  rt.window.testMenus.updateMenus();
+  rt.window.testThumbMemory.set(JSON.stringify([scope, 'file_1']), { key: JSON.stringify([scope, 'file_1']), savedAt: Date.now(), accessedAt: Date.now(), dataUrl: 'data:image/webp;base64,MQ==', persisted: true });
+  const qsaBefore = menuQueryCount;
+  const ac = new AbortController();
+  const heldP = rt.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_1', { signal: ac.signal });
+  heldP.catch(() => {});
+  await until(() => rt.window.testPending.getByFile('file_1').size === 1, 'menu image request was not held');
+  assert.equal(menuQueryCount, qsaBefore, 'handleMenuImage hit on clean menu must not run querySelectorAll([role=menuitem])');
+  ac.abort();
+  await assert.rejects(heldP, { name: 'AbortError' });
+
+  // When dirtyRows is non-empty, handleMenuImage MUST run updateMenus() before matching.
+  state.dirtyRows.add(row2);
+  const ac2 = new AbortController();
+  const heldP2 = rt.window.fetch('https://chatgpt.com/backend-api/estuary/content?id=file_1', { signal: ac2.signal });
+  heldP2.catch(() => {});
+  await until(() => state.dirtyRows.size === 0, 'dirtyRows must force updateMenus inside handleMenuImage');
+  ac2.abort();
+  await assert.rejects(heldP2, { name: 'AbortError' });
+  rt.window.testSession.stop();
+});
+
+test('1.0.5 성능: ComposerMentions schedulePaint 병합·Read→Write→Read→Write 배칭·오프스크린 제로 레이아웃·hostMeta 캐시', async () => {
+  const dom = createDomStub({
+    hidden: true,
+    selectors: sel => (sel.includes('data-prompt-link-href') && sel.includes('data-list-navigation-item') ? [p1, p2, p3, placeholder, uncovered] : []),
+  });
+  const db = mockDatabase();
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const ops = [];
+  const makePill = (id, file) => {
+    const pill = new dom.StubElement('a');
+    pill.setAttribute('data-prompt-link-href', `chatgpt-reference-image://${encodeURIComponent(id)}?assetPointer=sediment://${file}`);
+    const origMatches = pill.matches.bind(pill);
+    pill.matches = s => s.startsWith('[data-prompt-link-href^=') ? true : origMatches(s);
+    const glyph = new dom.StubElement('img');
+    glyph._rect = { left: 4, top: 4, right: 20, bottom: 20, width: 16, height: 16 };
+    pill._rect = { left: 0, top: 0, right: 80, bottom: 24, width: 80, height: 24 };
+    pill.getClientRects = () => [pill._rect];
+    const origGetRect = pill.getBoundingClientRect.bind(pill);
+    pill.getBoundingClientRect = () => { ops.push(`R1:${id}`); return origGetRect(); };
+    const origAppend = pill.append.bind(pill);
+    pill.append = (...nodes) => {
+      for (const n of nodes) {
+        if (n?.dataset?.refFastMentionIcon !== undefined) {
+          ops.push(`W1:${id}`);
+          n._rect = { left: 6, top: 4, right: 22, bottom: 20, width: 16, height: 16 };
+          const origImgRect = n.getBoundingClientRect.bind(n);
+          n.getBoundingClientRect = () => { ops.push(`R2:${id}`); return origImgRect(); };
+        }
+      }
+      return origAppend(...nodes);
+    };
+    pill.append(glyph);
+    return pill;
+  };
+  const p1 = makePill('AccountUserId_u~refimage_1', 'file_1');
+  const p2 = makePill('AccountUserId_u~refimage_2', 'file_2');
+  const p3 = makePill('AccountUserId_u~refimage_3', 'file_3');
+  // Off-screen placeholder suggestion row with NO img/svg:
+  const section = new dom.StubElement('div');
+  section.setAttribute('data-mention-section-id', 'reference-images');
+  const placeholder = new dom.StubElement('button');
+  placeholder.setAttribute('data-list-navigation-item', '');
+  placeholder.__reactFiber$t = { key: 'reference-image:AccountUserId_u~refimage_off', child: { memoizedProps: { assetPointer: 'sediment://file_off' } } };
+  let placeholderRectCalls = 0;
+  placeholder.getBoundingClientRect = () => { placeholderRectCalls += 1; return { left: 0, top: 0, width: 0, height: 0 }; };
+  // Uncovered suggestion row with img but missing thumbnail -> must cache hostMeta and skip mentionIconBox/fiber DFS on repeat frames.
+  let fiberWalks = 0;
+  const uncovered = new dom.StubElement('button');
+  uncovered.setAttribute('data-list-navigation-item', '');
+  const uncGlyph = new dom.StubElement('img');
+  uncovered.append(uncGlyph);
+  const uncFiber = { key: 'reference-image:AccountUserId_u~refimage_unc' };
+  Object.defineProperty(uncFiber, 'child', {
+    enumerable: true,
+    get() { fiberWalks += 1; return { memoizedProps: { assetPointer: 'sediment://file_unc' } }; },
+  });
+  uncovered.__reactFiber$t = uncFiber;
+  let uncRectCalls = 0;
+  uncovered.getBoundingClientRect = () => { uncRectCalls += 1; return { left: 0, top: 0, width: 40, height: 24 }; };
+
+  section.append(placeholder, uncovered);
+  dom.body.append(p1, p2, p3, section);
+
+  const rt = loadRuntime({
+    href: 'https://chatgpt.com/c/chat-mentions-batch',
+    document: dom.document,
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    URLSearchParams,
+    innerHeight: 1000,
+    indexedDB: db,
+    MutationObserver: class { observe() {} disconnect() {} },
+    Blob,
+    getComputedStyle: () => ({ position: 'static', borderRadius: '4px' }),
+    window: () => ({ localStorage: stateStorage(), addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async () => new Response(JSON.stringify({ id: 'user-1' }), { headers: { 'Content-Type': 'application/json' } }),
+    expose: [
+      'window.testMentions = composerMentions;',
+      'window.testStored = storedThumbnails;',
+      'window.testRecordOwner = (u, a, o) => recordVerifiedOwner(u, a, o);',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails'), 'db upgrade failed');
+  await rt.window.fetch('https://chatgpt.com/backend-api/me', { headers: { Authorization: 'Bearer tok', 'ChatGPT-Account-ID': 'acc-1' } });
+  rt.window.testRecordOwner('user-1', 'acc-1', 'AccountUserId_u');
+  const now = Date.now();
+  for (const f of ['file_1', 'file_2', 'file_3']) {
+    const k = JSON.stringify([scope, f]);
+    rt.window.testStored.records.set(k, { key: k, identity: 'user-1', savedAt: now, accessedAt: now, dataUrl: 'data:image/webp;base64,T0s=' });
+  }
+  const loadedKeys = [];
+  const origLoad = rt.window.testStored.load.bind(rt.window.testStored);
+  rt.window.testStored.load = key => { loadedKeys.push(key); return origLoad(key); };
+
+  // 1. Batched Read -> Write -> Read -> Write across p1, p2, p3.
+  rt.window.testMentions.paintIcons();
+  const r1Indices = ops.map((op, i) => op.startsWith('R1:') ? i : -1).filter(i => i >= 0);
+  const w1Indices = ops.map((op, i) => op.startsWith('W1:') ? i : -1).filter(i => i >= 0);
+  const r2Indices = ops.map((op, i) => op.startsWith('R2:') ? i : -1).filter(i => i >= 0);
+  assert.equal(r1Indices.length, 3);
+  assert.equal(w1Indices.length, 3);
+  assert.equal(r2Indices.length, 3);
+  assert.ok(Math.max(...r1Indices) < Math.min(...w1Indices), `all R1 reads must precede W1 writes: ${ops.join(',')}`);
+  assert.ok(Math.max(...w1Indices) < Math.min(...r2Indices), `all W1 writes must precede R2 reads: ${ops.join(',')}`);
+
+  // 2. Off-screen placeholder triggered 0 layout reads and 0 IDB loads.
+  assert.equal(placeholderRectCalls, 0, 'off-screen placeholder without glyph must do 0 layout reads');
+  assert.equal(loadedKeys.includes(JSON.stringify([scope, 'file_off'])), false, 'off-screen placeholder must not trigger IDB lookup');
+
+  // 3. Uncovered host cached hostMeta and did 0 layout reads; repeat paintIcons does 0 extra fiber walks.
+  assert.equal(uncRectCalls, 0, 'uncovered host without memory thumbnail must not measure layout');
+  const walksAfterFirst = fiberWalks;
+  assert.ok(walksAfterFirst > 0, 'initial uncovered host walks fiber once');
+  rt.window.testMentions.paintIcons();
+  rt.window.testMentions.paintIcons();
+  assert.equal(fiberWalks, walksAfterFirst, 'hostMeta WeakMap must prevent repeat fiber DFS for uncovered hosts');
+
+  // 4. schedulePaint() coalesces multiple synchronous calls into 1 paintIcons().
+  let paintCalls = 0;
+  const origPaint = rt.window.testMentions.paintIcons.bind(rt.window.testMentions);
+  rt.window.testMentions.paintIcons = () => { paintCalls += 1; return origPaint(); };
+  rt.window.testMentions.schedulePaint();
+  rt.window.testMentions.schedulePaint();
+  rt.window.testMentions.schedulePaint();
+  assert.equal(paintCalls, 0, 'schedulePaint must be asynchronous');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(paintCalls, 1, 'schedulePaint must coalesce multiple calls into one paintIcons()');
+});
+
+test('1.0.5 리팩터링·성능: 시작 프룬 스로틀·!protectionReady 단축·scopeKeyRange 적용·teardown 통합·invalidateCorrupt·reconnect·dead code', async () => {
+  // 1. Dead code removed: DownloadQueue has no .jobs getter; PersistentPreviewCache has no .backgroundWrites; centerRefreshGlyph omits .ref-fast-centered.
+  assert.equal('jobs' in DownloadQueue.prototype, false, 'DownloadQueue.jobs dead getter must be removed');
+  const hDead = diskPreviewHarness();
+  assert.equal('backgroundWrites' in hDead.cache, false, 'PersistentPreviewCache.backgroundWrites dead field must be removed');
+
+  // 2. PersistentPreviewCache.pruneNow() short-circuits before sorting/summing valid records when !protectionReady.
+  hDead.cache.protectionReady = false;
+  let sizeReads = 0;
+  const now = Date.now();
+  const kValid = hDead.key('v1');
+  const kExpired = hDead.key('exp1');
+  const expiredRec = { key: kExpired, scope: 'scope-a', savedAt: 1, accessedAt: 1, blob: new Blob(['x'], { type: 'image/webp' }) };
+  const validRec = {
+    key: kValid, scope: 'scope-a', savedAt: now, accessedAt: now,
+    blob: Object.defineProperties(Object.create(Blob.prototype), {
+      type: { value: 'image/webp' },
+      size: { get() { sizeReads += 1; return 4; } },
+    }),
+  };
+  const mockCache = new PersistentPreviewCache({
+    async request(_store, _mode, action) {
+      const deleted = [];
+      const table = {
+        getAll() {
+          const req = { result: [expiredRec, validRec], onsuccess: null };
+          queueMicrotask(() => req.onsuccess?.());
+          return req;
+        },
+        delete(k) { deleted.push(k); },
+      };
+      action(table);
+      await new Promise(resolve => setImmediate(resolve));
+      return deleted;
+    },
+  }, { scope: () => 'scope-a', diskLimit: 0, diskMaxBytes: 100, urls: { createObjectURL: () => 'b:1', revokeObjectURL() {} } });
+  mockCache.protectionReady = false;
+  const pruned = await mockCache.pruneNow();
+  assert.deepEqual(pruned, [kExpired], '!protectionReady must still remove expired/invalid records');
+  assert.equal(sizeReads, 2, '!protectionReady must only check blob.size inside validPreview (not sum valid records again)');
+  mockCache.clear();
+  hDead.cache.clear();
+
+  // 3. isReconnectedStorageError unit checks.
+  const dbOld = {}, dbNew = {};
+  assert.equal(isReconnectedStorageError({ cacheConnectionFailure: true, cacheReconnected: true }, dbOld), true);
+  assert.equal(isReconnectedStorageError({ cacheConnectionFailure: true, cacheStorageDb: dbOld }, dbNew), true);
+  assert.equal(isReconnectedStorageError({ cacheConnectionFailure: true, cacheStorageDb: dbOld }, dbOld), false);
+  assert.equal(isReconnectedStorageError({ cacheConnectionFailure: false, cacheReconnected: true }, dbNew), false);
+
+  // 4. Startup prune throttle in mount() + scopeKeyRange in readScope/indexScope + teardown unification + invalidateCorrupt + onReconnect.
+  const dom = createDomStub({ hidden: true });
+  dom.document.head = new dom.StubElement('head');
+  const ls = stateStorage();
+  ls.setItem('reference-menu-fast-prune-v1', String(Date.now())); // Recent prune -> must throttle!
+  const db = mockDatabase();
+  const scope = JSON.stringify(['AccountUserId_u', 'acc-1']);
+  const seenRanges = [];
+  const origOpen = db.open.bind(db);
+  db.open = (name, version) => {
+    const req = origOpen(name, version);
+    const conn = req.result;
+    if (conn && !conn._wrapped) {
+      conn._wrapped = true;
+      const origTx = conn.transaction.bind(conn);
+      conn.transaction = (storeName, mode) => {
+        const tx = origTx(storeName, mode);
+        const origStore = tx.objectStore.bind(tx);
+        tx.objectStore = s => {
+          const st = origStore(s);
+          const origGetAll = st.getAll;
+          const origGetAllKeys = st.getAllKeys;
+          st.getAll = range => { if (range !== undefined) seenRanges.push([storeName, 'getAll', range]); return origGetAll(); };
+          st.getAllKeys = range => { if (range !== undefined) seenRanges.push([storeName, 'getAllKeys', range]); return origGetAllKeys(); };
+          return st;
+        };
+        return tx;
+      };
+    }
+    return req;
+  };
+  let scheduledTimers = 0;
+  const rt = loadRuntime({
+    managed: true,
+    href: 'https://chatgpt.com/c/chat-teardown',
+    document: dom.document,
+    NodeFilter: dom.NodeFilter,
+    Element: dom.StubElement,
+    URLSearchParams,
+    innerHeight: 1000,
+    MutationObserver: class { observe() {} disconnect() {} },
+    indexedDB: db,
+    Blob,
+    IDBKeyRange: { bound: (lower, upper, lowerOpen, upperOpen) => ({ lower, upper, lowerOpen, upperOpen }) },
+    setTimeout: (fn, ms) => { if (ms === 3000) scheduledTimers += 1; return setTimeout(fn, ms); },
+    window: () => ({ localStorage: ls, addEventListener() {}, history: { pushState() {}, replaceState() {} } }),
+    fetch: async () => new Response('{}', { headers: { 'Content-Type': 'application/json' } }),
+    expose: [
+      'window.testStorage = storage;',
+      'window.testLoader = thumbnailLoader;',
+      'window.testCache = thumbnailCache;',
+      'window.testStored = storedThumbnails;',
+      'window.testPreview = previewLoader;',
+      'window.testHover = hoverPreview;',
+      'window.testBridge = nativeBridge;',
+      'window.testCatalog = catalogController;',
+      'window.testSession = cacheSession;',
+      'window.testMenus = menuController;',
+      'window.testPending = pendingRequests;',
+      'window.testSources = referenceSources;',
+      'window.testTasks = thumbnailTasks;',
+      'window.testCompleted = thumbnailCompleted;',
+      'window.testFailed = thumbnailFailed;',
+      'window.testSetScope = s => { setScope(s); if (s) activeTransport = { scope: s, identity: "user-1", api: {} }; };',
+      'window.testClearSession = (seq, opts) => clearUserSession(seq, opts);',
+      'window.testBgCatalogs = backgroundCatalogs;',
+    ],
+  });
+  await until(() => db.stores.has('thumbnails'), 'db upgrade failed');
+  assert.equal(scheduledTimers, 0, 'recent localStorage prune timestamp must skip scheduling startup prune timer');
+
+  // 4a. scopeKeyRange passed to readScope (thumbnails.getAll), indexScope (thumbnails.getAllKeys), and preloadScope (previews.getAll).
+  rt.window.testSetScope(scope);
+  await rt.window.testCache.load;
+  await rt.window.testStored.indexScope(scope);
+  await rt.window.testPreview.preloadScope(scope);
+  assert.ok(seenRanges.some(([s, m]) => s === 'thumbnails' && m === 'getAll'), 'readScope must pass scopeKeyRange to thumbnails.getAll');
+  assert.ok(seenRanges.some(([s, m]) => s === 'thumbnails' && m === 'getAllKeys'), 'indexScope must pass scopeKeyRange to thumbnails.getAllKeys');
+  assert.ok(seenRanges.some(([s, m]) => s === 'previews' && m === 'getAll'), 'preloadScope must pass scopeKeyRange to previews.getAll');
+
+  // 4b. ThumbnailLoader.reset() clears collections IN-PLACE (preserving module const aliases) & finish() prunes stale tasks/storageFailed.
+  const refsSources = rt.window.testSources;
+  const refsTasks = rt.window.testTasks;
+  const refsPending = rt.window.testPending;
+  const refsCompleted = rt.window.testCompleted;
+  const refsFailed = rt.window.testFailed;
+  const staleAc = new AbortController();
+  rt.window.testTasks.set(JSON.stringify([scope, 'file_removed']), { scope, file: 'file_removed', controller: staleAc });
+  rt.window.testLoader.storageFailed.add(JSON.stringify([scope, 'file_removed']));
+  rt.window.testLoader.finish(scope, [{ id: 'AccountUserId_u~refimage_keep', entity_name: 'K', asset_pointer: 'sediment://file_keep', thumbnail_asset_pointer: null }]);
+  assert.equal(staleAc.signal.aborted, true, 'ThumbnailLoader.finish must abort stale in-flight tasks');
+  assert.equal(rt.window.testTasks.size, 0);
+  assert.equal(rt.window.testLoader.storageFailed.size, 0, 'ThumbnailLoader.finish must delete stale storageFailed entries');
+
+  rt.window.testLoader.reset();
+  assert.equal(rt.window.testLoader.sources, refsSources, 'reset() must clear sources in-place');
+  assert.equal(rt.window.testLoader.tasks, refsTasks, 'reset() must clear tasks in-place');
+  assert.equal(rt.window.testLoader.pending, refsPending, 'reset() must clear pending in-place');
+  assert.equal(rt.window.testLoader.completed, refsCompleted, 'reset() must clear completed in-place');
+  assert.equal(rt.window.testLoader.failed, refsFailed, 'reset() must clear failed in-place');
+
+  // 4c. Read-only clearUserSession clears nativeBridge.bypassUntil = 0; active clearUserSession does NOT call hoverPreview.close() twice; cacheSession.cancel clears backgroundCatalogs.
+  rt.window.testSetScope(null);
+  rt.window.testBridge.bypassUntil = Date.now() + 30_000;
+  rt.window.testClearSession(10, { clearIdentity: false });
+  assert.equal(rt.window.testBridge.bypassUntil, 0, 'read-only clearUserSession must clear nativeBridge.bypassUntil');
+
+  rt.window.testSetScope(scope);
+  let hoverCloses = 0;
+  const origClose = rt.window.testHover.close.bind(rt.window.testHover);
+  rt.window.testHover.close = () => { hoverCloses += 1; return origClose(); };
+  rt.window.testClearSession(20, { clearIdentity: false });
+  assert.equal(hoverCloses, 1, 'active clearUserSession must close hoverPreview once (not double-clean)');
+  rt.window.testHover.close = origClose;
+
+  rt.window.testSetScope(null);
+  const bgAc = new AbortController();
+  rt.window.testBgCatalogs.set(scope, { controller: bgAc });
+  rt.window.testSession.cancel();
+  assert.equal(bgAc.signal.aborted, true);
+  assert.equal(rt.window.testBgCatalogs.size, 0, 'cacheSession.cancel must clear backgroundCatalogs even when activeScope === null');
+
+  // 4d. Active paint() onerror adds storedThumbnails.misses AND read-only paint() onerror never calls storage.delete.
+  const row = new dom.StubElement('div');
+  const slot = new dom.StubElement('div');
+  slot.setAttribute('data-leading-icon-slot', 'menu');
+  row.append(slot);
+  const kActive = JSON.stringify([scope, 'file_act']);
+  rt.window.testSetScope(scope);
+  let storageDeletes = 0;
+  const origDel = rt.window.testStorage.delete.bind(rt.window.testStorage);
+  rt.window.testStorage.delete = (...a) => { storageDeletes += 1; return origDel(...a); };
+  rt.window.testMenus.paint(row, { key: kActive, dataUrl: 'data:image/webp;base64,QQ==' }, { readOnly: false });
+  const activeImg = slot.querySelector('[data-ref-fast-thumbnail]');
+  activeImg.onerror();
+  assert.equal(rt.window.testStored.misses.has(kActive), true, 'active paint() onerror must add key to storedThumbnails.misses');
+  assert.equal(storageDeletes, 1, 'active paint() onerror must delete corrupt record from storage');
+
+  const kRo = JSON.stringify([scope, 'file_ro']);
+  rt.window.testMenus.paint(row, { key: kRo, dataUrl: 'data:image/webp;base64,Qg==' }, { readOnly: true });
+  const roImg = slot.querySelector('[data-ref-fast-thumbnail]');
+  roImg.onerror();
+  assert.equal(rt.window.testStored.misses.has(kRo), true);
+  assert.equal(storageDeletes, 1, 'read-only paint() onerror must NEVER call storage.delete');
+
+  // 4e. storage.onReconnect delegates to resumeAfterReconnect(closedDbs) WITHOUT mutating previewLoader.paused.cacheConnectionFailure!
+  const closedDb = {};
+  rt.window.testStorage.closedDbs.add(closedDb);
+  const pausedErr = Object.assign(new Error('db closing'), { cacheStorageFailure: true, cacheConnectionFailure: false, cacheStorageDb: closedDb });
+  rt.window.testPreview.paused = pausedErr;
+  rt.window.testStorage.onReconnect();
+  assert.equal(rt.window.testPreview.paused, null, 'onReconnect must lift previewLoader pause for closedDb');
+  assert.equal(pausedErr.cacheConnectionFailure, false, 'onReconnect must not mutate paused Error object in place');
+  rt.window.testSession.stop();
 });

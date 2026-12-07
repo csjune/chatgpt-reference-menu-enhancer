@@ -45,6 +45,3 @@ Desktop.ini
 
 # Agent worktrees
 /.claude/worktrees/
-
-# Built extension packages
-/dist/

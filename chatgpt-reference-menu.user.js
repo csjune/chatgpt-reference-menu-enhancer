@@ -10,7 +10,7 @@
 // @name:pt-BR         Menu de referências aprimorado para ChatGPT
 // @name:ru            Улучшенное меню референсов ChatGPT
 // @namespace          local.chatgpt.reference-menu
-// @version            1.0.4
+// @version            1.0.5
 // @description        Adds reference-name search, cached thumbnails and larger previews to ChatGPT image reference menus.
 // @description:ko     ChatGPT 이미지 참고 자료 메뉴에 이름 검색·썸네일 캐시·큰 미리보기를 추가합니다.
 // @description:ja     ChatGPT の画像参照メニューに、参照名の検索、サムネイルのキャッシュ、大きなプレビューを追加します。
@@ -703,7 +703,7 @@ SOFTWARE.
   }
 
   function detachedDownload(fetcher, input, init) {
-    return signal => fetcher(input, { ...init, signal });
+    return signal => fetcher(input, { ...init, signal: signal ?? null });
   }
 
   const OPENAI_CDN_HOST = /(^|\.)(oaiusercontent\.com|openaiusercontent\.com)$/i;
@@ -998,7 +998,7 @@ SOFTWARE.
     }
     active(menu) {
       return Boolean(menu?.isConnected && menu.getAttribute?.('data-state') !== 'closed' &&
-        [...this.getMenus()].includes(menu));
+        !isClosedPopoverMenu(menu) && [...this.getMenus()].includes(menu));
     }
     keeps(menu, event) {
       return this.active(menu) && !this.contains(menu, event?.relatedTarget);
@@ -1088,12 +1088,10 @@ SOFTWARE.
     const glyph = icon.querySelector('.ref-fast-glyph');
     const position = glyph && refreshGlyphPosition(glyph.textContent);
     if (!position) {
-      icon.classList.remove('ref-fast-centered');
       if (glyph) Object.assign(glyph.style, { position: '', left: '', top: '' });
-      return; // Keep the glyph static if precise metrics are unavailable.
+      return;
     }
     Object.assign(glyph.style, { position: 'absolute', left: `${position.left}px`, top: `${position.top}px` });
-    icon.classList.add('ref-fast-centered');
   }
 
   function uiStatus(tokens, detail) {
@@ -1390,6 +1388,21 @@ SOFTWARE.
     return !props.items.some(item => item.reference_image_id === referenceId);
   }
 
+  const rowMetaCache = new WeakMap();
+  function cachedRowMeta(row) {
+    const fiber = reactFiber(row);
+    const cached = rowMetaCache.get(row);
+    if (cached && cached.fiber === fiber && cached.fiberKey === (fiber?.key ?? null) &&
+        (!cached.providerFiber || cached.providerFiber.memoizedProps?.items === cached.providerItems)) {
+      return cached;
+    }
+    const { fiber: providerFiber, props, referenceId } = rowFiberInfo(row);
+    const isLibrary = !props ? true : (!referenceId ? false : !props.items.some(item => item.reference_image_id === referenceId));
+    const meta = { fiber, fiberKey: fiber?.key ?? null, providerFiber, providerItems: props?.items ?? null, isLibrary, referenceId };
+    rowMetaCache.set(row, meta);
+    return meta;
+  }
+
   function nativeCatalog(node, accountId, personalUserId = null) {
     for (let fiber = reactFiber(node), depth = 0; fiber && depth < FIBER_DEPTH; fiber = fiber.return, depth++) {
       const props = referenceProvider(fiber);
@@ -1454,11 +1467,16 @@ SOFTWARE.
     }
 
     get size() { return this.queued.size; }
-    get jobs() { return [...this.queued]; }
 
-    run(task, signal, foreground = () => true) {
+    priorityOf(fn) {
+      const value = fn();
+      if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+      return value ? 2 : 0;
+    }
+
+    run(task, signal, priority = () => 2) {
       return new Promise((resolve, reject) => {
-        const job = { task, signal, resolve, reject, foreground };
+        const job = { task, signal, resolve, reject, priority };
         const cancel = () => {
           if (this.queued.delete(job)) {
             job.cleanup();
@@ -1472,7 +1490,7 @@ SOFTWARE.
         }
         signal?.addEventListener('abort', cancel, { once: true });
         this.queued.add(job);
-        if (this.active < this.limit && (this.activeBackground < this.backgroundLimit || foreground())) {
+        if (this.active < this.limit && (this.activeBackground < this.backgroundLimit || this.priorityOf(priority) > 0)) {
           this.drain();
         }
       });
@@ -1480,16 +1498,16 @@ SOFTWARE.
 
     drain() {
       while (this.active < this.limit && this.queued.size) {
-        let picked = null, foreground = false;
+        let picked = null, bestPriority = -Infinity;
         for (const job of this.queued) {
-          if (job.foreground()) {
+          const priority = this.priorityOf(job.priority);
+          if (priority > bestPriority) {
             picked = job;
-            foreground = true;
-            break;
+            bestPriority = priority;
           }
-          if (!picked) picked = job;
         }
         if (!picked) break;
+        const foreground = bestPriority > 0;
         if (!foreground && this.activeBackground >= this.backgroundLimit) break;
         this.queued.delete(picked);
         picked.cleanup();
@@ -1506,6 +1524,49 @@ SOFTWARE.
           this.drain();
         });
       }
+    }
+  }
+
+  const EMPTY_PENDING_SET = new Set();
+  class IndexedPendingSet extends Set {
+    constructor() {
+      super();
+      this.byFile = new Map();
+      this.unchecked = new Set();
+    }
+    add(job) {
+      if (!super.has(job)) {
+        super.add(job);
+        if (job?.file !== undefined) {
+          let bucket = this.byFile.get(job.file);
+          if (!bucket) { bucket = new Set(); this.byFile.set(job.file, bucket); }
+          bucket.add(job);
+        }
+        if (job && !job.checking && !job.settled) this.unchecked.add(job);
+      }
+      return this;
+    }
+    delete(job) {
+      const removed = super.delete(job);
+      if (removed) {
+        this.unchecked.delete(job);
+        if (job?.file !== undefined) {
+          const bucket = this.byFile.get(job.file);
+          if (bucket) {
+            bucket.delete(job);
+            if (!bucket.size) this.byFile.delete(job.file);
+          }
+        }
+      }
+      return removed;
+    }
+    clear() {
+      super.clear();
+      this.byFile.clear();
+      this.unchecked.clear();
+    }
+    getByFile(file) {
+      return this.byFile.get(file) || EMPTY_PENDING_SET;
     }
   }
 
@@ -1559,8 +1620,12 @@ SOFTWARE.
   // Share the original response between thumbnail and preview work. Keep only a
   // short, bounded overlap window so neighbouring queue jobs can reuse it too.
   class SharedImages {
-    constructor({ limit = 6, maxBytes = 32 * 1024 * 1024, lifetime = 3000 } = {}) {
-      Object.assign(this, { limit, maxBytes, lifetime }); this.entries = new Map(); this.bytes = 0;
+    constructor({ limit = 6, maxBytes = 32 * 1024 * 1024, lifetime = 3000, now = Date.now } = {}) {
+      Object.assign(this, { limit, maxBytes, lifetime, now }); this.entries = new Map(); this.bytes = 0;
+    }
+    has(key) {
+      const entry = this.entries.get(key);
+      return Boolean(entry && (!entry.settled || (entry.retained && entry.expiresAt > this.now())));
     }
     remove(key, entry) {
       if (this.entries.get(key) !== entry) return;
@@ -1577,7 +1642,7 @@ SOFTWARE.
           const data = { blob: await response.blob(), status: response.status, statusText: response.statusText, headers: response.headers };
           entry.settled = true; entry.data = data;
           if (this.entries.get(key) === entry && response.ok && /^image\//i.test(data.blob.type) && data.blob.size <= this.maxBytes) {
-            entry.retained = true; this.bytes += data.blob.size;
+            entry.retained = true; entry.expiresAt = this.now() + this.lifetime; this.bytes += data.blob.size;
             entry.timer = setTimeout(() => this.remove(key, entry), this.lifetime); entry.timer?.unref?.();
             for (const [oldKey, old] of this.entries) {
               if (this.entries.size <= this.limit && this.bytes <= this.maxBytes) break;
@@ -1601,20 +1666,69 @@ SOFTWARE.
   }
 
   class PreviewLoader {
-    constructor({ cache, queue, load, scope, changed = () => {} }) {
-      Object.assign(this, { cache, queue, load, scope, changed });
+    constructor({ cache, queue, load, scope, hasShared = () => false, changed = () => {} }) {
+      Object.assign(this, { cache, queue, load, scope, hasShared, changed });
       this.inventory = new ThumbnailInventory(reference =>
         referenceFile(reference) ? previewKey('', reference) : null);
       this.references = new Map(); this.tasks = new Map(); this.pendingQueue = new Map();
       this.visible = new Set(); this.wanted = new Map(); this.paused = null;
       this.storageFailed = new Set(); // Entry keys marked failed only because their disk write could not run.
+      this.removals = new Map();
+      this.readyKeys = new Set();
+      this.writeCount = 0;
+      this.preloadGen = 0;
+      this.preloadFailed = null;
       cache.protectionReady = false;
       cache.onRemoved = keys => this.removed(keys);
       cache.onReady = record => this.confirm(record);
     }
     current(entry) { return entry.transport.scope === this.scope() && this.references.get(entry.reference.id) === entry; }
     queueCap() { return Math.max((this.queue.backgroundLimit || 2) * 2, 4); }
-    isPriority(entry) { return this.visible.has(entry.reference.id) || this.wanted.has(entry.key); }
+    priority(entry) {
+      if (this.wanted.has(entry.key)) return 4;
+      const file = referenceFile(entry.reference);
+      const shared = Boolean(file && this.hasShared(JSON.stringify([entry.transport.scope, file])));
+      if (this.visible.has(entry.reference.id)) return shared ? 3 : 1;
+      return shared ? 0 : -1;
+    }
+    isPriority(entry) { return this.priority(entry) > 0; }
+    preloadScope(scope) {
+      if (!scope || scope !== this.scope() || typeof this.cache?.preloadScope !== 'function') return Promise.resolve();
+      const gen = ++this.preloadGen;
+      const removalsBefore = new Map(this.removals);
+      const expectedIdentity = typeof this.cache.identity === 'function' ? this.cache.identity() : null;
+      return Promise.resolve().then(() => this.cache.preloadScope(scope, expectedIdentity)).then(keys => {
+        if (gen !== this.preloadGen || scope !== this.scope()) return;
+        this.preloadFailed = null;
+        if (!(keys instanceof Set) || !keys.size) return;
+        for (const key of keys) {
+          if ((this.removals.get(key) || 0) !== (removalsBefore.get(key) || 0)) continue;
+          this.readyKeys.add(key);
+        }
+        let changed = false;
+        for (const entry of this.references.values()) {
+          if (!this.readyKeys.has(entry.key) || !this.current(entry)) continue;
+          const item = this.inventory.items.get(entry.reference.id);
+          if (item && item.status !== 'ready') {
+            this.inventory.mark(entry.signature, 'ready');
+            changed = true;
+          }
+          if (this.pendingQueue.delete(entry.key)) changed = true;
+          const task = this.tasks.get(entry.key);
+          if (task && !task.started && !this.wanted.has(entry.key)) {
+            task.controller.abort();
+            this.tasks.delete(entry.key);
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.pump();
+          this.changed();
+        }
+      }).catch(() => {
+        if (gen === this.preloadGen && scope === this.scope()) this.preloadFailed = scope;
+      });
+    }
     prepareEntry(scope, reference, transport, retrySet = null) {
       if (scope !== this.scope()) return null;
       const key = previewKey(scope, reference), old = this.references.get(reference.id);
@@ -1629,6 +1743,11 @@ SOFTWARE.
         this.references.set(reference.id, entry); this.cache.protectedKeys.add(key);
       } else { old.reference = reference; old.transport = transport; }
       const entry = this.references.get(reference.id), item = this.inventory.items.get(reference.id);
+      if (this.readyKeys.has(entry.key) && item?.file) {
+        this.pendingQueue.delete(entry.key);
+        if (item.status !== 'ready') this.inventory.mark(entry.signature, 'ready');
+        return entry;
+      }
       if (retrySet && !retrySet.has(key)) {
         retrySet.add(key);
         const writePaused = this.paused && this.paused.cacheStorageOperation !== 'read';
@@ -1703,10 +1822,21 @@ SOFTWARE.
           this.pump();
         });
       } else this.pump();
-      this.cache.prune().catch(() => {}); this.changed();
+      if (this.writeCount > 0) {
+        this.writeCount = 0;
+        this.cache.prune().catch(() => {});
+      }
+      this.changed();
     }
     ensure(entry, override = null) {
       this.pendingQueue.delete(entry.key);
+      if (!override && !this.wanted.has(entry.key) && this.readyKeys.has(entry.key)) {
+        if (this.current(entry)) {
+          this.inventory.mark(entry.signature, 'ready');
+          this.changed();
+        }
+        return { controller: new AbortController(), ready: Promise.resolve(null), done: Promise.resolve(), started: false };
+      }
       const existing = this.tasks.get(entry.key);
       if (existing && !existing.controller.signal.aborted) return existing;
       let resolve, reject;
@@ -1717,23 +1847,39 @@ SOFTWARE.
       task.done = this.queue.run(async () => {
         task.started = true;
         const signal = task.controller.signal;
-        // A superseded cache write (AbortError while still current) is retried; an account change is not.
-        await withRetries(signal, async () => {
+        const attempt = async () => {
           signal.throwIfAborted();
           if (!this.current(entry)) throw new DOMException('Preview account changed', 'AbortError');
           let result = await this.cache.read(entry.key, signal);
+          let wrote = false;
           if (!result) {
             const response = await boundedImage(signal => task.load(signal), CONFIG.requestTimeoutSeconds * 1000, signal);
             if (!response.ok) { const error = new Error('Preview download failed'); error.retryable = response.status >= 500; throw error; }
             result = await this.cache.store(entry.key, await response.blob(), signal);
+            wrote = true;
           }
           if (!this.current(entry)) throw new DOMException('Preview account changed', 'AbortError');
+          const removalsBefore = this.removals.get(entry.key) || 0;
           task.resolve(result.record); // A popup can display this before the disk commit.
           await result.committed;
           signal.throwIfAborted();
-          if (this.current(entry)) this.inventory.mark(entry.signature, 'ready');
-        }, error => error.cacheStorageFailure || !this.current(entry));
-      }, task.controller.signal, () => this.isPriority(entry)).catch(error => {
+          if (wrote) this.writeCount += 1;
+          if ((this.removals.get(entry.key) || 0) !== removalsBefore) {
+            if (this.current(entry) && !this.paused) this.pendingQueue.set(entry.key, entry);
+            return;
+          }
+          if (this.current(entry)) {
+            this.readyKeys.add(entry.key);
+            this.inventory.mark(entry.signature, 'ready');
+          }
+        };
+        // A superseded cache write (AbortError while still current) is retried; an account change is not.
+        await withReconnectRetry(signal, attempt, {
+          currentDb: () => this.cache?.storage?.db,
+          canRetry: () => this.current(entry),
+          fatal: (error, reconnected) => (error.cacheStorageFailure && !reconnected(error)) || !this.current(entry),
+        });
+      }, task.controller.signal, () => this.priority(entry)).catch(error => {
         task.reject(error);
         if (!this.current(entry) || task.controller.signal.aborted) return;
         if (error.cacheStorageFailure) {
@@ -1755,7 +1901,10 @@ SOFTWARE.
       }).finally(() => {
         if (this.tasks.get(entry.key) === task) this.tasks.delete(entry.key);
         this.pump();
-        if (!this.tasks.size && !this.pendingQueue.size && !this.paused) this.cache.prune().catch(() => {});
+        if (!this.tasks.size && !this.pendingQueue.size && !this.paused && this.writeCount > 0 && this.cache.protectionReady) {
+          this.writeCount = 0;
+          this.cache.prune().catch(() => {});
+        }
         this.changed();
       });
       this.changed(); return task;
@@ -1765,14 +1914,16 @@ SOFTWARE.
       try { id = JSON.parse(record.key)[1]; } catch { return; }
       const entry = this.references.get(id);
       if (!entry || entry.key !== record.key || !this.current(entry)) return;
+      this.readyKeys.add(entry.key);
       this.pendingQueue.delete(entry.key);
       this.inventory.mark(entry.signature, 'ready'); this.changed();
     }
     async request(reference, transport, signal, override) {
       signal?.throwIfAborted();
+      if (transport.scope !== this.scope()) throw new DOMException('Preview account changed', 'AbortError');
+      if (this.paused) throw this.paused;
       this.inventory.register([reference]);
       const entry = this.prepareEntry(transport.scope, reference, transport);
-      if (this.paused) throw this.paused;
       if (!entry || !this.current(entry)) throw new DOMException('Preview account changed', 'AbortError');
       this.wanted.set(entry.key, (this.wanted.get(entry.key) || 0) + 1);
       const task = this.ensure(entry, override);
@@ -1786,8 +1937,15 @@ SOFTWARE.
     }
     // After the database reconnects, a pause caused by the lost connection is lifted and its work rerun.
     // Pauses from other storage errors (such as quota) keep the existing policy.
-    resumeAfterReconnect() {
-      if (!this.paused?.cacheConnectionFailure) return false;
+    resumeAfterReconnect(closedDbs = null) {
+      if (this.preloadFailed && this.preloadFailed === this.scope()) {
+        this.preloadFailed = null;
+        void this.preloadScope(this.scope());
+      }
+      if (!this.paused) return false;
+      const connectionFailure = Boolean(this.paused.cacheConnectionFailure ||
+        (closedDbs && this.paused.cacheStorageDb && closedDbs.has(this.paused.cacheStorageDb)));
+      if (!connectionFailure) return false;
       this.paused = null;
       for (const [k, task] of this.tasks) if (task.controller.signal.aborted) this.tasks.delete(k);
       for (const entry of this.references.values()) {
@@ -1807,6 +1965,10 @@ SOFTWARE.
     setVisible(ids) { this.visible = new Set(ids); this.pump(); this.queue.drain(); }
     removed(keys) {
       const removed = new Set(keys);
+      for (const key of removed) {
+        this.readyKeys.delete(key);
+        this.removals.set(key, (this.removals.get(key) || 0) + 1);
+      }
       for (const entry of this.references.values()) if (removed.has(entry.key) && this.inventory.items.get(entry.reference.id)?.status === 'ready') {
         this.inventory.mark(entry.signature, 'pending');
         if (!this.paused && !this.tasks.has(entry.key)) this.pendingQueue.set(entry.key, entry);
@@ -1815,7 +1977,12 @@ SOFTWARE.
       this.changed();
     }
     reset() {
+      this.preloadGen += 1;
+      this.preloadFailed = null;
+      this.readyKeys.clear();
+      this.writeCount = 0;
       this.pendingQueue.clear();
+      this.removals.clear();
       for (const task of this.tasks.values()) { task.reject(new DOMException('Preview account changed', 'AbortError')); task.controller.abort(); }
       this.tasks.clear(); this.references.clear(); this.visible.clear(); this.wanted.clear(); this.inventory.reset();
       this.paused = null; this.storageFailed.clear(); this.cache.protectedKeys.clear(); this.cache.protectionReady = false; this.changed();
@@ -1923,19 +2090,26 @@ SOFTWARE.
     }
     resume() {
       if (!this.pageActive || !this.chatId || !this.enabled || !this.context || this.running) return;
-      const attempt = { chatId: this.chatId, key: this.context.key, auth: this.context.authorization ?? null };
-      if (this.failedStart && this.failedStart.chatId === attempt.chatId &&
-          this.failedStart.key === attempt.key && this.failedStart.auth === attempt.auth) return;
+      const initial = { chatId: this.chatId, key: this.context.key, auth: this.context.authorization ?? null };
+      if (this.failedStart && this.failedStart.chatId === initial.chatId &&
+          this.failedStart.key === initial.key && this.failedStart.auth === initial.auth) return;
       const controller = new AbortController(); this.controller = controller; this.running = true;
+      let attempt = initial;
       Promise.resolve().then(() => {
-        if (!controller.signal.aborted && this.controller === controller) return this.start(this.context, controller.signal);
+        if (!controller.signal.aborted && this.controller === controller) {
+          attempt = { chatId: this.chatId, key: this.context.key, auth: this.context.authorization ?? null };
+          return this.start(this.context, controller.signal);
+        }
       }).then(() => {
         if (this.controller === controller) this.failedStart = null;
       }, () => {
         // Startup failure leaves caching idle until the next open, token rotation, chat or account.
         if (this.controller === controller) {
           this.running = false; this.controller = null; this.failedStart = attempt;
-          this.cancel();
+          this.cancel({ failed: true });
+          if (this.context?.key === attempt.key && (this.context.authorization ?? null) !== attempt.auth) {
+            this.resume();
+          }
         }
       }).finally(() => this.changed());
     }
@@ -2001,7 +2175,7 @@ SOFTWARE.
     constructor(index, readLabels, readId = () => null) { this.index = index; this.readLabels = readLabels; this.readId = readId; }
     init(state) {
       Object.assign(state, { rows: [], filteredRows: [], references: new Map(), rowsByFile: new Map(),
-        readOnlyRefs: new Map(), readOnlyByFile: new Map(), lastItemCount: 0,
+        readOnlyRefs: new Map(), readOnlyByFile: new Map(), lastReadOnlySnapshot: null, readOnlySynced: false, lastItemCount: 0,
         details: new Map(), rowsById: new Map(), rowsByLabel: new Map(), dirtyIds: new Set(), dirtyNames: new Set(), dirtyRows: new Set(), query: null });
     }
     isManaged(state, row) { return Boolean(state?.details?.has(row)); }
@@ -2190,6 +2364,27 @@ SOFTWARE.
     }
   }
 
+  function isReconnectedStorageError(error, currentDb) {
+    return Boolean(error?.cacheConnectionFailure &&
+      (error.cacheReconnected || (error.cacheStorageDb && currentDb && currentDb !== error.cacheStorageDb)));
+  }
+
+  async function withReconnectRetry(signal, attempt, { fatal = () => false, canRetry = () => true, currentDb = () => null } = {}) {
+    const reconnected = error => Boolean(error?.cacheStorageFailure && isReconnectedStorageError(error, currentDb()));
+    try {
+      return await withRetries(signal, attempt, error => fatal(error, reconnected));
+    } catch (error) {
+      if (!signal?.aborted && canRetry() && reconnected(error)) return await attempt();
+      throw error;
+    }
+  }
+
+  function scopeKeyRange(scope) {
+    if (typeof scope !== 'string' || typeof IDBKeyRange === 'undefined' || typeof IDBKeyRange?.bound !== 'function') return undefined;
+    const prefix = `[${JSON.stringify(scope)},`;
+    return IDBKeyRange.bound(`${prefix}"`, `${prefix}#`, false, true);
+  }
+
   class CatalogSession {
     constructor({ owner, provisional = false, onOwner = null, request, onPage, onComplete, timeout = 30000 }) {
       Object.assign(this, { owner, provisional, onOwner, request, onPage, onComplete, timeout });
@@ -2225,7 +2420,10 @@ SOFTWARE.
       return this.requests.get(cursor);
     }
     page(cursor) {
-      if (this.complete && this.pages.has(cursor)) return Promise.resolve(this.pages.get(cursor));
+      if (this.complete) {
+        if (this.pages.has(cursor)) return Promise.resolve(this.pages.get(cursor));
+        return Promise.reject(new Error('Catalog session already completed'));
+      }
       if (!this.requests.has(cursor)) this.requests.set(cursor, withRetries(this.controller.signal, async () => {
         const response = await boundedImage(signal => this.request(cursor, signal), this.timeout, this.controller.signal);
         if (!response.ok) {
@@ -2367,7 +2565,6 @@ SOFTWARE.
       this.versions = new Map();
       this.generation = 0;
       this.pending = Promise.resolve();
-      this.backgroundWrites = 0;
       this.protectedKeys = new Set();
       this.protectionReady = true;
       this.onRemoved = () => {};
@@ -2400,7 +2597,10 @@ SOFTWARE.
         if (this.writes.get(key) === write) break;
       }
       const version = this.versions.get(key) || 0;
-      const loaded = await this.read(key, signal).catch(error => { if (error?.name === 'AbortError') throw error; return null; });
+      const loaded = await this.read(key, signal).catch(error => {
+        if (signal?.aborted && error?.name === 'AbortError') throw error;
+        return null;
+      });
       if (!loaded || generation !== this.generation || version !== (this.versions.get(key) || 0)) return null;
       return this.remember(loaded.record);
     }
@@ -2411,6 +2611,25 @@ SOFTWARE.
       this.accessWrites.prime(record.key, record.accessedAt);
       this.accessWrites.touch(record.key, this.memory.now());
       return url;
+    }
+    preloadScope(scope, expectedIdentity = this.identity?.() ?? null) {
+      if (!scope || scope !== this.scope()) return Promise.resolve(new Set());
+      const generation = this.generation;
+      const versionsBefore = new Map(this.versions);
+      const range = scopeKeyRange(scope);
+      return this.storage.request('previews', 'readonly', table =>
+        range === undefined ? table.getAll() : table.getAll(range)).then(records => {
+        const ready = new Set();
+        if (generation !== this.generation || scope !== this.scope()) return ready;
+        for (const record of records || []) {
+          if (!record || previewScope(record.key) !== scope) continue;
+          if (record.identity && expectedIdentity && record.identity !== expectedIdentity) continue;
+          if (this.invalidated.has(record.key)) continue;
+          if ((this.versions.get(record.key) || 0) !== (versionsBefore.get(record.key) || 0)) continue;
+          if (validPreview(record, this.disk) && processedPreview(record)) ready.add(record.key);
+        }
+        return ready;
+      });
     }
     async read(key, signal) {
       signal?.throwIfAborted();
@@ -2432,7 +2651,7 @@ SOFTWARE.
             if (!current()) return null;
             record = { ...record, ...resized, processing: PREVIEW_PROCESSING };
             if (!validPreview(record, this.disk) || !processedPreview(record)) { this.delete(key); return null; }
-            committed = this.persist(record, version);
+            committed = this.persist(record, version, true);
           }
           committed.then(() => { if (current()) this.onReady(record); }).catch(() => {});
           return { record, committed };
@@ -2464,6 +2683,7 @@ SOFTWARE.
       if (!scope || scope !== this.scope() || !(blob instanceof Blob) || !/^image\//i.test(blob.type) || !blob.size) throw new Error('Invalid large preview');
       const version = (this.versions.get(key) || 0) + 1;
       this.versions.set(key, version);
+      this.reads.delete(key);
       const write = { version, record: null, ready: null };
       this.writes.set(key, write);
       write.ready = (async () => {
@@ -2504,14 +2724,16 @@ SOFTWARE.
       return committed;
     }
     delete(key) {
+      const generation = this.generation;
       this.memory.delete(key);
       this.writes.delete(key);
       const version = (this.versions.get(key) || 0) + 1;
       this.versions.set(key, version);
+      this.reads.delete(key);
       this.invalidated.add(key);
       this.onRemoved([key]);
       void this.enqueue(() => this.storage.delete('previews', key)).catch(() => {}).finally(() => {
-        if ((this.versions.get(key) || 0) === version) this.invalidated.delete(key);
+        if (this.generation === generation && (this.versions.get(key) || 0) === version) this.invalidated.delete(key);
       });
     }
     clear() {
@@ -2526,6 +2748,8 @@ SOFTWARE.
     }
     pruneNow() {
       const removed = [];
+      const startGen = this.generation;
+      const versionsBefore = new Map(this.versions);
       return this.storage.request('previews', 'readwrite', table => {
         const request = table.getAll();
         request.onsuccess = () => {
@@ -2534,21 +2758,23 @@ SOFTWARE.
             if (validPreview(record, this.disk)) valid.push(record);
             else { removed.push(record.key); table.delete(record.key); }
           }
+          if (!this.protectionReady) return;
           valid.sort((a, b) => (a.accessedAt || a.savedAt) - (b.accessedAt || b.savedAt));
           let bytes = valid.reduce((sum, record) => sum + record.blob.size, 0), count = valid.length;
           for (const record of valid) {
-            if (!this.protectionReady) break;
             if (count <= this.disk.limit && bytes <= this.disk.maxBytes) break;
             if (this.protectedKeys.has(record.key)) continue;
             removed.push(record.key); table.delete(record.key); count--; bytes -= record.blob.size;
           }
         };
       }).then(() => {
-        if (removed.length) {
-          for (const key of removed) this.memory.delete(key);
-          this.onRemoved(removed);
+        const effective = startGen !== this.generation ? [] : removed.filter(key =>
+          (this.versions.get(key) || 0) === (versionsBefore.get(key) || 0) && !this.writes.has(key));
+        if (effective.length) {
+          for (const key of effective) this.memory.delete(key);
+          this.onRemoved(effective);
         }
-        return removed;
+        return effective;
       });
     }
     prune() {
@@ -2663,7 +2889,7 @@ SOFTWARE.
   }
 
   if (typeof window === 'undefined' && typeof module === 'object' && module !== null && module.exports) {
-    module.exports = { CONFIG, UI_MESSAGES, UI_ICONS, ReferenceFocusGate, renderUiStatus, glyphPosition, resolveUiLocale, uiLocale, translateUi, matchesSearch, searchWords, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, verifiedOwner, cleanReference, fresh, validThumbnail, catalogBody, createCatalogSnapshot, validCatalogRecord, detachedDownload, boundedImage, thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, nativeCatalog, referenceButton, referenceStatus, referenceNotice, referenceRefreshState, ReferenceClickGate, patchReactProps, REFERENCE_HOVER_EVENTS, mentionReferenceId, mentionHighlighted, highlightedMention, mentionImagePointers, referenceOwner, mentionIconBox, referencePill, RecentMisses, ReferenceIndex, DownloadQueue, ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, conversationIdFromPath, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, AccessWriteBatch, MenuRows, CatalogSession, waitWithSignal, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition };
+    module.exports = { CONFIG, UI_MESSAGES, UI_ICONS, ReferenceFocusGate, renderUiStatus, glyphPosition, resolveUiLocale, uiLocale, translateUi, matchesSearch, searchWords, fileKey, pointerFileHex, contentKey, scopeKey, scopeOwner, scopeKeyRange, verifiedOwner, cleanReference, fresh, validThumbnail, catalogBody, createCatalogSnapshot, validCatalogRecord, detachedDownload, boundedImage, thumbnailMatchesReference, menuAvatarRequest, effectiveRequestHeaders, cleanRequestHeaders, referenceTransport, mergeReference, rowFiberInfo, isLibraryMenuItem, nativeSelection, nativeCatalog, referenceButton, referenceStatus, referenceNotice, referenceRefreshState, ReferenceClickGate, patchReactProps, REFERENCE_HOVER_EVENTS, mentionReferenceId, mentionHighlighted, highlightedMention, mentionImagePointers, referenceOwner, mentionIconBox, referencePill, RecentMisses, ReferenceIndex, DownloadQueue, IndexedPendingSet, ThumbnailInventory, SharedImages, PreviewLoader, ChatCacheSession, chatIdFor, conversationIdFromPath, deletedChatId, CHAT_CACHE_PREFIX, CHAT_CACHE_RECENT_KEY, AccessWriteBatch, MenuRows, CatalogSession, waitWithSignal, isReconnectedStorageError, PreviewCache, PersistentPreviewCache, HoverPreview, resizePreview, previewImageSize, previewPosition };
     return;
   }
   if (window.top !== window || window.__referenceMenuFastInstalled) return;
@@ -2735,7 +2961,14 @@ SOFTWARE.
       this.opening = this.openDatabase().then(db => {
         this.opening = null; this.db = db; this.openError = null; this.reopenDelay = 0;
         clearTimeout(this.reopenTimer); this.reopenTimer = null;
-        if (this.lost) { this.lost = false; this.reconnects += 1; this.onReconnect?.(); }
+        if (this.lost) {
+          this.lost = false;
+          this.reconnects += 1;
+          for (const [op, entry] of this.errors) {
+            if (entry.info?.reason === 'unavailable') this.errors.delete(op);
+          }
+          this.onReconnect?.();
+        }
         return db;
       }, error => {
         this.opening = null;
@@ -2817,6 +3050,7 @@ SOFTWARE.
               }
               if (this.db !== db && error && typeof error === 'object' && !quota) {
                 error.cacheConnectionFailure = true;
+                if (this.db) error.cacheReconnected = true;
               }
               if (error && typeof error === 'object' && !quota) error.cacheStorageDb = db;
               reject(error);
@@ -2829,8 +3063,8 @@ SOFTWARE.
           const timer = setTimeout(() => abort(new DOMException('Cache transaction timed out', 'TimeoutError')),
             CONFIG.storageTimeoutSeconds * 1000);
           transaction.oncomplete = () => finish();
-          transaction.onerror = () => finish(transaction.error || new Error('Cache transaction failed'));
-          transaction.onabort = () => finish(transaction.error || new Error('Cache transaction aborted'));
+          transaction.onerror = event => finish(event?.target?.error || transaction.error || new Error('Cache transaction failed'));
+          transaction.onabort = event => finish(transaction.error || event?.target?.error || new Error('Cache transaction aborted'));
           try { request = action(transaction.objectStore(store)); }
           catch (error) { abort(error); }
         });
@@ -2912,6 +3146,7 @@ SOFTWARE.
       this.records = new Map();
       this.sessions = new Map();
       this.indexed = null;
+      this.needsPublish = false;
       this.published = new WeakMap();
       this.publishing = new WeakMap();
     }
@@ -2940,18 +3175,7 @@ SOFTWARE.
       this.indexReferences(items, complete);
       if (complete) {
         inventory.finish(items);
-        const currentFiles = new Set();
-        for (const item of items) for (const file of referenceFiles(item)) currentFiles.add(file);
-        for (const file of referenceSources.keys()) if (!currentFiles.has(file)) referenceSources.delete(file);
-        for (const key of thumbnailCompleted) {
-          try { const [s, f] = JSON.parse(key); if (s === scope && !currentFiles.has(f)) thumbnailCompleted.delete(key); } catch {}
-        }
-        for (const key of thumbnailFailed) {
-          try { const [s, f] = JSON.parse(key); if (s === scope && !currentFiles.has(f)) thumbnailFailed.delete(key); } catch {}
-        }
-        for (const [key, entry] of thumbnailLoader.pendingQueue) {
-          if (entry.scope === scope && !currentFiles.has(entry.file)) thumbnailLoader.pendingQueue.delete(key);
-        }
+        thumbnailLoader.finish(scope, items);
       }
       this.cacheReferences(scope, items, retrySet);
       if (complete && cacheAllowed()) previewLoader.finish(scope, items);
@@ -2981,7 +3205,7 @@ SOFTWARE.
           thumbnailCompleted.add(key);
           inventory.mark(file, 'ready');
         } else if (thumbnailFailed.has(key)) inventory.mark(file, 'failed');
-        else queueThumbnail(scope, file, signal => downloadReference(reference, transport, signal));
+        else if (!storageWriteFailed) queueThumbnail(scope, file, signal => downloadReference(reference, transport, signal));
       }
       if (previewItems.length) previewLoader.registerMany(scope, previewItems, transport, retrySet);
       updateProgress();
@@ -3004,6 +3228,8 @@ SOFTWARE.
         this.clearReferenceIndex();
       }
       catalogError = false;
+      let snapshotPreserved = preserveSnapshot;
+      const shouldPublish = preserveSnapshot || restart || this.needsPublish;
       const retrySet = restart || !preserveSnapshot ? new Set() : null;
       const session = new CatalogSession({
         owner: JSON.parse(scope)[0],
@@ -3014,19 +3240,26 @@ SOFTWARE.
           if (!nextScope || nextScope === scope) return;
           const oldScope = scope;
           scope = nextScope;
+          this.invalidations.set(oldScope, (this.invalidations.get(oldScope) || 0) + 1);
           invalidation = this.invalidations.get(nextScope) || 0;
           recordVerifiedOwner(transport.identity ?? userId, account, nextOwner);
           if (transport === activeTransport || transport.scope === oldScope) transport.scope = nextScope;
+          if (activeTransport && activeTransport.scope === oldScope) {
+            activeTransport.scope = nextScope;
+            activeTransport.provisional = false;
+          }
           this.sessions.delete(oldScope);
           this.collectedPageCounts.delete(oldScope);
           this.records.delete(oldScope);
           safely(storage.delete('catalogs', oldScope));
           if (activeScope === oldScope) {
+            catalogEpoch += 1;
             const promotingTransport = activeTransport;
             const previousVerifiedAt = verifiedAt;
             setScope(nextScope);
             activeTransport = promotingTransport;
             verifiedAt = previousVerifiedAt || Date.now();
+            snapshotPreserved = false;
           }
           this.sessions.set(nextScope, session);
           this.collectedPageCounts.set(nextScope, session.pages.size);
@@ -3035,7 +3268,7 @@ SOFTWARE.
         timeout: CONFIG.requestTimeoutSeconds * 1000,
         onPage: items => {
           this.collectedPageCounts.set(scope, session.pages.size);
-          return preserveSnapshot ? this.cacheReferences(scope, items, retrySet) : this.registerReferences(scope, items, false, retrySet);
+          return snapshotPreserved ? this.cacheReferences(scope, items, retrySet) : this.registerReferences(scope, items, false, retrySet);
         },
         onComplete: async pages => {
           session.controller.signal.throwIfAborted();
@@ -3050,15 +3283,20 @@ SOFTWARE.
           // Metadata is complete when the final page arrives, independently of disk persistence.
           this.indexed = record;
           this.registerReferences(scope, items, true, retrySet);
-          if (preserveSnapshot || restart) this.publish(record, scope);
+          if (session.publishOnComplete) this.publish(record, scope);
           safely(storage.request('catalogs', 'readwrite', table => {
             if (!session.controller.signal.aborted && activeScope === scope && (this.invalidations.get(scope) || 0) === invalidation) {
               return table.put(record);
+            }
+          }).then(() => {
+            if (!session.controller.signal.aborted && activeScope === scope && (this.invalidations.get(scope) || 0) === invalidation) {
+              channel?.postMessage({ type: 'saved', scope });
             }
           }));
         },
       });
       session.servingSnapshot = preserveSnapshot;
+      session.publishOnComplete = shouldPublish;
       // Native menu requests waiting on the cancelled session follow this replacement.
       if (restart && existing) existing.replacement = session;
       this.sessions.set(scope, session);
@@ -3084,21 +3322,26 @@ SOFTWARE.
     async cachedForAccount(account, identity) {
       if (!identity) return null;
       const expectedAccount = account || 'server-verified';
+      const invalidationSnapshot = new Map(this.invalidations);
+      const stillValidScope = key => (this.invalidations.get(key) || 0) === (invalidationSnapshot.get(key) || 0);
       if (activeScope && activeAccount === account) {
         const known = await this.loadCatalog(activeScope, false);
-        if (known && validCatalogRecord(known, { expectedIdentity: identity })) {
+        if (userId !== identity) return null;
+        if (known && stillValidScope(known.key) && validCatalogRecord(known, { expectedIdentity: identity })) {
           try { if (JSON.parse(known.key)[1] === expectedAccount) return known; } catch {}
         }
       }
       const candidates = new Map();
       const addCandidate = record => {
-        if (!validCatalogRecord(record, { expectedIdentity: identity })) return;
+        if (!record || !stillValidScope(record.key) || !validCatalogRecord(record, { expectedIdentity: identity })) return;
         try { if (JSON.parse(record.key)[1] !== expectedAccount) return; } catch { return; }
         const previous = candidates.get(record.key);
         if (!previous || (record.savedAt || 0) >= (previous.savedAt || 0)) candidates.set(record.key, record);
       };
       for (const rec of this.records.values()) addCandidate(rec);
       const stored = await storage.request('catalogs', 'readonly', table => table.getAll()).catch(() => []) || [];
+      if (userId !== identity) return null;
+      for (const key of candidates.keys()) if (!stillValidScope(key)) candidates.delete(key);
       for (const rec of stored) addCandidate(rec);
       const sorted = [...candidates.values()].sort((a, b) => {
         const aReady = a.pages.some(p => p.items.length > 0) && !a.provisional ? 1 : 0;
@@ -3118,7 +3361,12 @@ SOFTWARE.
     refreshOnOpen() {
       syncChatRoute();
       // Opening this chat's reference menu replaces the removed start button.
-      if (cacheSession.chatId) cacheSession.begin();
+      if (cacheSession.chatId) {
+        if (cacheSession.running && !activeScope && !catalogBarrier && !pendingBootstrap) {
+          cacheSession.suspend();
+        }
+        cacheSession.begin();
+      }
       const scope = activeScope, transport = activeTransport, epoch = catalogEpoch;
       if (!cacheAllowed() || !scope || transport?.scope !== scope || catalogBarrier) return;
       // The app can reopen its own query cache without issuing another fetch.
@@ -3133,11 +3381,17 @@ SOFTWARE.
       for (const state of mountedMenus.values()) {
         const node = state.menu.querySelector('[role="menuitem"]') || state.menu;
         const bridge = nativeCatalog(node, activeAccount, userId);
-        if (!bridge || this.published.get(bridge.query) === record || this.publishing.get(bridge.query) === record) continue;
+        if (!bridge) continue;
+        if (this.published.get(bridge.query) === record) {
+          this.needsPublish = false;
+          continue;
+        }
+        if (this.publishing.get(bridge.query) === record) continue;
         const apply = () => {
           if (!state.menu.isConnected || activeScope !== scope || this.records.get(scope) !== record ||
               !matchesQueryAccount(bridge.query, activeAccount, userId) || bridge.query.queryKey[2] !== bridge.cacheKey) return;
           this.published.set(bridge.query, record);
+          this.needsPublish = false;
           try { bridge.scope.queryClient.setQueryData(bridge.query.queryKey, record.pages.flatMap(page => page.items)); }
           catch { /* A changed app bridge can still consume the fresh snapshot on the next open. */ }
         };
@@ -3153,9 +3407,12 @@ SOFTWARE.
     }
 
     async loadCatalog(scope, activate = true) {
+      const invalidation = this.invalidations.get(scope) || 0;
+      const expectedUser = userId;
       let record = this.records.get(scope);
       if (!record) {
         record = await storage.get('catalogs', scope).catch(() => null);
+        if ((this.invalidations.get(scope) || 0) !== invalidation || userId !== expectedUser) return null;
         if (record) this.records.set(scope, record);
       }
       if (!validCatalogRecord(record, { expectedScope: scope, expectedIdentity: userId || null })) {
@@ -3181,8 +3438,8 @@ SOFTWARE.
       return record;
     }
 
-    async invalidate(scope) {
-      dropCatalogScope(scope, { local: true });
+    async invalidate(scope, { abortBootstrap = true } = {}) {
+      dropCatalogScope(scope, { local: true, abortBootstrap });
       await storage.delete('catalogs', scope).catch(() => {});
       channel?.postMessage({ type: 'invalidate', scope });
     }
@@ -3206,16 +3463,28 @@ SOFTWARE.
     }
 
     // One read replaces thousands of individual IndexedDB lookups while opening a menu.
-    readScope(scope) {
-      return this.storage.request('thumbnails', 'readonly', table => table.getAll()).then(records => {
+    readScope(scope, reconnectedRetry = false) {
+      const range = scopeKeyRange(scope);
+      return this.storage.request('thumbnails', 'readonly', table =>
+        range === undefined ? table.getAll() : table.getAll(range)).then(records => {
         if (activeScope !== scope) return;
         this.loadFailed = null;
         for (const record of records || []) {
-          let owner;
-          try { [owner] = JSON.parse(record.key); } catch { continue; }
-          if (owner === scope && usableThumbnail(record) && !this.memory.has(record.key)) {
-            this.memory.set(record.key, { ...record, persisted: true });
-            this.accessWrites.prime(record.key, record.accessedAt);
+          let owner, file;
+          try { [owner, file] = JSON.parse(record.key); } catch { continue; }
+          if (owner === scope && usableThumbnail(record)) {
+            if (!this.memory.has(record.key)) {
+              this.memory.set(record.key, { ...record, persisted: true });
+              this.accessWrites.prime(record.key, record.accessedAt);
+            }
+            thumbnailFailed.delete(record.key);
+            thumbnailCompleted.add(record.key);
+            if (file) {
+              inventory.mark(file, 'ready');
+              for (const job of pendingRequests.getByFile(file)) {
+                if (job.scope === scope) job.cachedKey = record.key;
+              }
+            }
           }
         }
         // Settle already-queued unstarted tasks for cached thumbnails immediately without dirtying accessedAt.
@@ -3224,8 +3493,8 @@ SOFTWARE.
           const record = this.memory.get(key);
           if (!usableThumbnail(record)) continue;
           thumbnailLoader.pendingQueue.delete(key);
-          for (const job of pendingRequests) {
-            if (job.scope === scope && job.file === entry.file) job.cachedKey = key;
+          for (const job of pendingRequests.getByFile(entry.file)) {
+            if (job.scope === scope) job.cachedKey = key;
           }
           thumbnailCompleted.add(key);
           inventory.mark(entry.file, 'ready');
@@ -3236,16 +3505,23 @@ SOFTWARE.
           if (!usableThumbnail(record)) continue;
           task.controller.abort();
           thumbnailTasks.delete(key);
-          for (const job of pendingRequests) {
-            if (job.scope === scope && job.file === task.file) job.cachedKey = key;
+          for (const job of pendingRequests.getByFile(task.file)) {
+            if (job.scope === scope) job.cachedKey = key;
           }
           thumbnailCompleted.add(key);
           inventory.mark(task.file, 'ready');
         }
         for (const state of mountedMenus.values()) scheduleMenuPaint(state);
         updateProgress();
-        composerMentions.paintIcons();
-      }).catch(() => { if (activeScope === scope) this.loadFailed = scope; });
+        composerMentions.schedulePaint();
+      }).catch(error => {
+        if (activeScope !== scope) return;
+        if (!reconnectedRetry && isReconnectedStorageError(error, this.storage.db)) {
+          this.load = this.readScope(scope, true);
+          return this.load;
+        }
+        this.loadFailed = scope;
+      });
     }
 
     reloadAfterReconnect() {
@@ -3336,7 +3612,7 @@ SOFTWARE.
       this.writeCount += 1;
       if (activeScope === scope) {
         paintFile(file, record);
-        composerMentions.paintIcons();
+        composerMentions.schedulePaint();
       }
     }
   }
@@ -3347,13 +3623,14 @@ SOFTWARE.
       this.downloads = new DownloadQueue(CONFIG.concurrentDownloads, CONFIG.backgroundDownloads);
       this.sharedImages = new SharedImages();
       this.sources = new Map();
-      this.pending = new Set();
+      this.pending = new IndexedPendingSet();
       this.tasks = new Map();
       this.pendingQueue = new Map();
       this.completed = new Set();
       this.failed = new Set();
       this.storageFailed = new Set(); // Keys failed only because cache storage could not be written.
       this.lastWriteErrorDb = null;
+      this.permanentWriteError = false;
       this.visibleFiles = new Set();
       this.scheduled = false;
     }
@@ -3432,7 +3709,8 @@ SOFTWARE.
 
     waitForMenuImage(file, signal, download, scope, kind = 'image', perform = download) {
       return new Promise((resolve, reject) => {
-        const job = { file, signal, download, scope, kind, perform, resolve, reject, checking: false, settled: false };
+        const selectedKey = kind === 'metadata' ? JSON.stringify([scope, file, 'metadata']) : JSON.stringify([scope, file]);
+        const job = { file, signal, download, scope, kind, perform, resolve, reject, checking: false, settled: false, selectedKey };
         job.cancel = () => {
           if (job.settled) return;
           job.settled = true;
@@ -3449,8 +3727,8 @@ SOFTWARE.
 
     settleNativeImages(scope, file, response, error) {
       let releaseMetadata = false;
-      for (const job of [...this.pending]) {
-        if (job.scope !== scope || job.file !== file) continue;
+      for (const job of [...this.pending.getByFile(file)]) {
+        if (job.scope !== scope) continue;
         if (job.kind === 'metadata') {
           if (error || !response?.ok) releaseMetadata = true;
           continue;
@@ -3481,7 +3759,7 @@ SOFTWARE.
       }
       this.failed.delete(key);
       inventory.mark(file, 'pending');
-      if (this.visibleFiles.has(file) || this.tasks.size < this.queueCap()) {
+      if (this.visibleFiles.has(file) || this.tasks.size < this.queueCap() || storageWriteFailed) {
         this.startTask(key, scope, file, download, localOnly);
       } else {
         this.pendingQueue.set(key, { scope, file, download, localOnly });
@@ -3503,10 +3781,7 @@ SOFTWARE.
         if (cached) {
           statistics.thumbnailHits += 1;
           paintFile(file, cached);
-          composerMentions.paintIcons();
-          for (const job of this.pending) {
-            if (job.scope === scope && job.file === file) job.cachedKey = key;
-          }
+          composerMentions.schedulePaint();
           // Keep native full-size requests pending on a hit; a 48px response would
           // contaminate the application's original-image query cache.
         } else {
@@ -3516,7 +3791,7 @@ SOFTWARE.
             throw error;
           }
           task.started = true;
-          const saved = await withRetries(controller.signal, async () => {
+          const attempt = async () => {
             const response = await boundedImage(signal => task.download(signal), CONFIG.requestTimeoutSeconds * 1000, controller.signal);
             if (controller.signal.aborted || activeScope !== scope) return false;
             if (!response.ok) {
@@ -3529,11 +3804,26 @@ SOFTWARE.
             await saveThumbnail(scope, file, response, controller.signal);
             if (!thumbnailMemory.get(key)?.persisted) throw new Error('Preview could not be cached');
             return true;
-          }, error => activeScope !== scope || error.cacheStorageFailure);
+          };
+          const saved = await withReconnectRetry(controller.signal, attempt, {
+            currentDb: () => storage.db,
+            canRetry: () => activeScope === scope,
+            fatal: (error, reconnected) => activeScope !== scope || (error.cacheStorageFailure && !reconnected(error)),
+          });
           if (!saved) return;
         }
-        if (activeScope === scope) { this.completed.add(key); inventory.mark(file, 'ready'); }
-      }, controller.signal, () => this.visibleFiles.has(file)).catch(error => {
+        if (activeScope === scope) {
+          this.completed.add(key);
+          inventory.mark(file, 'ready');
+          for (const job of this.pending.getByFile(file)) {
+            if (job.scope === scope) job.cachedKey = key;
+          }
+        }
+      }, controller.signal, () => {
+        const hasShared = this.sharedImages.has(key);
+        if (this.visibleFiles.has(file)) return hasShared ? 3 : 2;
+        return hasShared ? 0 : -1;
+      }).catch(error => {
         if (activeScope !== scope || controller.signal.aborted) return;
         this.failed.add(key);
         inventory.mark(file, 'failed');
@@ -3541,13 +3831,31 @@ SOFTWARE.
           this.storageFailed.add(key);
           // Only a pause caused solely by a lost connection is lifted automatically after reconnecting.
           if (!error.cachePaused) {
-            this.lastWriteErrorDb = !error.cacheConnectionFailure ? (error.cacheStorageDb || null) : null;
-            storageWriteConnectionOnly = (!storageWriteFailed || storageWriteConnectionOnly) && Boolean(error.cacheConnectionFailure);
+            const connectionFailure = Boolean(error.cacheConnectionFailure);
+            const errorDb = !connectionFailure ? (error.cacheStorageDb || null) : null;
+            if (!storageWriteFailed) {
+              storageWriteConnectionOnly = connectionFailure;
+              this.lastWriteErrorDb = errorDb;
+              this.permanentWriteError = !connectionFailure && !errorDb;
+            } else if (!connectionFailure) {
+              if (!errorDb || this.permanentWriteError || (this.lastWriteErrorDb && this.lastWriteErrorDb !== errorDb)) {
+                storageWriteConnectionOnly = false;
+                this.lastWriteErrorDb = null;
+                this.permanentWriteError = true;
+              } else if (storageWriteConnectionOnly) {
+                storageWriteConnectionOnly = false;
+                this.lastWriteErrorDb = errorDb;
+              }
+            }
           }
           storageWriteFailed = true;
           this.pendingQueue.clear();
-          // The network is fine: native requests still waiting for this file fetch it themselves.
-          releaseNativeImages(scope, file);
+          // The network is fine: native requests still waiting for uncached files fetch them themselves.
+          const filesToRelease = new Set([file]);
+          for (const job of this.pending) {
+            if (job.scope === scope && !job.cachedKey) filesToRelease.add(job.file);
+          }
+          for (const targetFile of filesToRelease) releaseNativeImages(scope, targetFile);
         } else this.settleNativeImages(scope, file, error.response || null, error.response ? undefined : error);
       }).finally(() => {
         if (this.tasks.get(key) === task) this.tasks.delete(key);
@@ -3581,10 +3889,14 @@ SOFTWARE.
       }
     }
 
-    resumeAfterReconnect() {
-      if (!storageWriteFailed || !storageWriteConnectionOnly) return false;
+    resumeAfterReconnect(closedDbs = null) {
+      if (!storageWriteFailed) return false;
+      const connectionOnly = storageWriteConnectionOnly || Boolean(closedDbs && !this.permanentWriteError &&
+        this.lastWriteErrorDb && closedDbs.has(this.lastWriteErrorDb));
+      if (!connectionOnly) return false;
       storageWriteFailed = false; storageWriteConnectionOnly = false;
       this.lastWriteErrorDb = null;
+      this.permanentWriteError = false;
       const scope = activeScope, keys = [...this.storageFailed];
       this.storageFailed.clear();
       for (const key of keys) {
@@ -3606,6 +3918,85 @@ SOFTWARE.
       return true;
     }
 
+    invalidateCorrupt(key, { readOnly = false } = {}) {
+      let owner = null, file = null;
+      try {
+        const parsed = JSON.parse(key);
+        if (Array.isArray(parsed)) [owner, file] = parsed;
+      } catch { return; }
+      if (readOnly) {
+        storedThumbnails.misses.add(key);
+        storedThumbnails.records.delete(key);
+        storedThumbnails.knownKeys.delete(key);
+        if (file) releaseReadOnlyPending(file);
+        return;
+      }
+      if (!activeScope || activeTransport?.scope !== activeScope || owner !== activeScope) return;
+      thumbnailMemory.delete(key);
+      this.completed.delete(key);
+      storedThumbnails.misses.add(key);
+      storedThumbnails.records.delete(key);
+      storedThumbnails.knownKeys.delete(key);
+      safely(storage.delete('thumbnails', key));
+      if (file) {
+        inventory.mark(file, 'pending');
+        for (const job of this.pending.getByFile(file)) {
+          if (job.cachedKey === key) {
+            job.checking = false;
+            job.cachedKey = null;
+            if (!job.settled) this.pending.unchecked.add(job);
+          }
+        }
+        const source = this.sources.get(file);
+        if (source && source.transport.scope === activeScope) {
+          this.queueThumbnail(activeScope, file, signal => this.downloadReference(source.reference, source.transport, signal));
+        }
+        this.scheduleImagePump();
+      }
+    }
+
+    finish(scope, items) {
+      const currentFiles = new Set();
+      for (const item of items) for (const file of referenceFiles(item)) currentFiles.add(file);
+      for (const file of this.sources.keys()) if (!currentFiles.has(file)) this.sources.delete(file);
+      for (const [key, entry] of this.pendingQueue) {
+        if (entry.scope === scope && !currentFiles.has(entry.file)) this.pendingQueue.delete(key);
+      }
+      for (const [key, task] of this.tasks) {
+        if (task.scope === scope && !currentFiles.has(task.file)) {
+          task.controller.abort();
+          this.tasks.delete(key);
+        }
+      }
+      for (const set of [this.completed, this.failed, this.storageFailed]) {
+        for (const key of set) {
+          try { const [s, f] = JSON.parse(key); if (s === scope && !currentFiles.has(f)) set.delete(key); } catch {}
+        }
+      }
+    }
+
+    reset({ releaseScope = null } = {}) {
+      this.sharedImages.clear();
+      this.sources.clear();
+      this.pendingQueue.clear();
+      for (const task of this.tasks.values()) task.controller.abort();
+      this.tasks.clear();
+      this.completed.clear();
+      this.failed.clear();
+      this.storageFailed.clear();
+      this.lastWriteErrorDb = null;
+      this.permanentWriteError = false;
+      storageWriteFailed = false;
+      storageWriteConnectionOnly = false;
+      if (releaseScope) {
+        const filesToRelease = new Set();
+        for (const job of this.pending) if (job.scope === releaseScope) filesToRelease.add(job.file);
+        for (const file of filesToRelease) releaseNativeImages(releaseScope, file);
+      } else {
+        for (const job of [...this.pending]) job.cancel();
+      }
+    }
+
     pumpImages() {
       this.visibleFiles = new Set();
       const visibleIds = new Set();
@@ -3617,13 +4008,14 @@ SOFTWARE.
           for (const file of referenceFiles(ref)) this.visibleFiles.add(file);
         }
       }
-      previewLoader.setVisible(visibleIds);
-      for (const job of this.pending) {
-        if (job.checking || job.settled) continue;
+      for (const job of [...this.pending.unchecked]) {
+        this.pending.unchecked.delete(job);
+        if (!this.pending.has(job) || job.checking || job.settled) continue;
         if (job.signal?.aborted) { job.cancel(); continue; }
         job.checking = true;
         // Cache hits must not wait behind thousands of queued background downloads.
-        const cached = thumbnailMemory.get(JSON.stringify([job.scope, job.file]));
+        const key = JSON.stringify([job.scope, job.file]);
+        const cached = thumbnailMemory.get(key);
         if (usableThumbnail(cached)) {
           job.cachedKey = cached.key;
           this.completed.add(cached.key);
@@ -3637,9 +4029,11 @@ SOFTWARE.
             ? signal => this.downloadReference(source.reference, source.transport, signal)
             : null);
           if (download) this.queueThumbnail(job.scope, job.file, download);
+          else if (!this.tasks.has(key) && !this.pendingQueue.has(key)) releaseNativeImages(job.scope, job.file);
         }
       }
       this.pumpQueue();
+      previewLoader.setVisible(visibleIds);
       this.downloads.drain(); // Re-evaluate queued priorities after a scroll or search.
       updateProgress();
     }
@@ -3654,30 +4048,40 @@ SOFTWARE.
       this.bypassUntil = 0;
     }
     releaseNativeImages(scope, file, { metadataOnly = false } = {}) {
-      const jobs = [...pendingRequests].filter(job => job.scope === scope && job.file === file);
+      const matching = (isMetadata = null) => {
+        const out = [];
+        for (const job of pendingRequests.getByFile(file)) {
+          if (job.scope !== scope) continue;
+          if (isMetadata !== null && (isMetadata ? job.kind !== 'metadata' : job.kind === 'metadata')) continue;
+          out.push(job);
+        }
+        return out;
+      };
+      const jobs = matching();
       if (!jobs.length) return;
-      const finishGroup = (group, selectedKey, executor) => {
+      const finishGroup = (group, selectedKey, executor, isMetadata) => {
         if (!group.length || this.selectedRequests.has(selectedKey)) return;
         const request = boundedImage(executor, CONFIG.selectedImageTimeoutSeconds * 1000);
         this.selectedRequests.set(selectedKey, request);
         safely(request.then(response => {
-          for (const job of group) thumbnailLoader.finishNativeImage(job, response?.clone());
+          for (const job of new Set([...group, ...matching(isMetadata)])) thumbnailLoader.finishNativeImage(job, response?.clone());
         }).catch(error => {
-          for (const job of group) thumbnailLoader.finishNativeImage(job, null, error);
+          for (const job of new Set([...group, ...matching(isMetadata)])) thumbnailLoader.finishNativeImage(job, null, error);
         }).finally(() => {
           if (this.selectedRequests.get(selectedKey) === request) this.selectedRequests.delete(selectedKey);
         }));
       };
       if (!metadataOnly) {
         const imageJobs = jobs.filter(job => job.kind !== 'metadata');
-        finishGroup(imageJobs, JSON.stringify([scope, file]), imageJobs[0]?.download);
+        finishGroup(imageJobs, JSON.stringify([scope, file]), imageJobs[0]?.download, false);
       }
       const metadataJobs = jobs.filter(job => job.kind === 'metadata');
-      finishGroup(metadataJobs, JSON.stringify([scope, file, 'metadata']), metadataJobs[0]?.perform || metadataJobs[0]?.download);
+      finishGroup(metadataJobs, JSON.stringify([scope, file, 'metadata']), metadataJobs[0]?.perform || metadataJobs[0]?.download, true);
     }
 
     pruneSelection() {
-      if (this.selection && !this.selection.invoked && !this.selection.menu.isConnected) {
+      if (this.selection && !this.selection.invoked &&
+          (!this.selection.menu.isConnected || isClosedPopoverMenu(this.selection.menu))) {
         const stale = this.selection;
         this.selection = null;
         stale.controller.abort();
@@ -3689,22 +4093,30 @@ SOFTWARE.
       if (event.type === 'keydown' && !['Enter', ' ', 'Spacebar'].includes(event.key)) return;
       const row = event.target instanceof Element ? event.target.closest('[role="menuitem"]') : null;
       if (!row || row.getAttribute('aria-disabled') === 'true' || row.hasAttribute('disabled')) return;
+      menuController.readOnlyHover = null;
       hoverPreview.close();
-      if (!this.passThrough.has(row) && event.type !== 'pointerdown' && (event.type !== 'click' || event.button === undefined || event.button === 0)) {
-        const state = [...mountedMenus.values()].find(state => state.menu.isConnected && state.menu.contains(row));
-        if (state && this.selection) { event.preventDefault(); event.stopImmediatePropagation(); return; }
-        const bridge = state && activeScope && activeTransport?.scope === activeScope ? nativeSelection(row, activeAccount, userId) : null;
-        if (bridge && verifiedOwner([bridge.reference]) === scopeOwner(activeScope)) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          safely(this.selectOneReference(state, row, bridge, activeTransport));
+      const state = [...mountedMenus.values()].find(s => s.menu.isConnected && !isClosedPopoverMenu(s.menu) && s.menu.contains(row));
+      if (!this.passThrough.has(row)) {
+        if (state && this.selection) {
+          if (event.type !== 'pointerdown') { event.preventDefault(); event.stopImmediatePropagation(); }
           return;
         }
+        if (event.button === undefined || event.button === 0) {
+          const bridge = state && activeScope && activeTransport?.scope === activeScope ? nativeSelection(row, activeAccount, userId) : null;
+          if (bridge && verifiedOwner([bridge.reference]) === scopeOwner(activeScope)) {
+            if (event.type === 'pointerdown') return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            safely(this.selectOneReference(state, row, bridge, activeTransport));
+            return;
+          }
+        }
       }
-      for (const state of mountedMenus.values()) {
-        const ref = state.references.get(row) || state.readOnlyRefs?.get(row) ||
-          (state.menu.contains(row) ? menuController.rowReference(row, state) : null);
-        if (!ref || !state.menu.isConnected) continue;
+      if (event.type === 'pointerdown' && event.button !== undefined && event.button !== 0) return;
+      for (const mountedState of mountedMenus.values()) {
+        const ref = mountedState.references.get(row) || mountedState.readOnlyRefs?.get(row) ||
+          (mountedState.menu.contains(row) ? menuController.rowReference(row, mountedState) : null);
+        if (!ref || !mountedState.menu.isConnected || isClosedPopoverMenu(mountedState.menu)) continue;
         // Run in capture phase, before React starts regeneration. New application
         // requests must never join the preview-only queue during this operation.
         this.bypassUntil = Date.now() + CONFIG.selectedImageTimeoutSeconds * 1000;
@@ -3738,12 +4150,14 @@ SOFTWARE.
       this.selection = operation;
       const href = location.href;
       let invoked = false;
+      let sending = null;
       const verifying = localizedNotice('verify', 'verifyingReference', true);
       state.notice = verifying;
       state.menu.setAttribute('aria-busy', 'true');
       showStatus(state);
-      const current = () => !operation.controller.signal.aborted && activeScope === transport.scope &&
-        activeTransport?.scope === transport.scope && location.href === href && state.menu.isConnected && row.isConnected;
+      const current = () => !operation.controller.signal.aborted && this.selection === operation &&
+        activeScope === transport.scope && activeTransport?.scope === transport.scope &&
+        location.href === href && state.menu.isConnected && !isClosedPopoverMenu(state.menu) && row.isConnected;
       try {
         statistics.singleReferenceChecks += 1;
         const response = await boundedImage(signal => transport.api.verify(initial.reference.id, signal),
@@ -3775,26 +4189,30 @@ SOFTWARE.
           this.releaseNativeImages(transport.scope, file);
         }
         this.continueCatalog(bridge, transport);
-        state.notice = localizedNotice('send', 'sendingRegeneration', true);
+        sending = localizedNotice('send', 'sendingRegeneration', true);
+        state.notice = sending;
         showStatus(state);
         invoked = true;
         operation.invoked = true;
         const sent = await bridge.onRecreate(bridge.reference);
-        if (sent) {
-          statistics.fastSelections += 1;
-          state.notice = localizedNotice('check', 'regenerationSent');
-          if (state.input?.dispatchEvent && typeof KeyboardEvent === 'function') {
-            state.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-          }
-        } else state.notice = localizedNotice('send', 'regenerationUnavailable', false, true);
+        if (this.selection === operation) {
+          if (sent) {
+            statistics.fastSelections += 1;
+            state.notice = localizedNotice('check', 'regenerationSent');
+            if (state.input?.dispatchEvent && typeof KeyboardEvent === 'function') {
+              state.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+            }
+          } else state.notice = localizedNotice('send', 'regenerationUnavailable', false, true);
+        }
       } catch (error) {
         if (current()) state.notice = localizedNotice(invoked ? 'send' : 'verify',
           invoked ? 'regenerationFailed' : error?.name === 'TimeoutError' ? 'verifyTimeout' :
             error?.uiMessageKey || 'verifyFailed', false, true);
       } finally {
-        if (this.selection === operation) this.selection = null;
-        if (state.notice === verifying) state.notice = null;
-        state.menu.removeAttribute('aria-busy');
+        const active = this.selection === operation;
+        if (active) this.selection = null;
+        if (state.notice === verifying || (sending && state.notice === sending)) state.notice = null;
+        if (active || !this.selection) state.menu.removeAttribute('aria-busy');
         showStatus(state);
       }
     }
@@ -3818,7 +4236,7 @@ SOFTWARE.
       safely(storedPreviewUrl(key).then(url => {
         if (this.lookup !== lookup) return;
         this.lookup = null;
-        if (!url) { this.misses.add(key); return; }
+        if (!url) { if (canOpen(lookup)) this.misses.add(key); return; }
         if (!canOpen(lookup)) return;
         show(url, lookup);
       }));
@@ -3829,7 +4247,7 @@ SOFTWARE.
   class ReferenceMenuController {
     constructor(index) {
       this.mounted = new Map();
-      this.rows = new MenuRows(index, row => this.rowLabels(row), row => rowFiberInfo(row).referenceId);
+      this.rows = new MenuRows(index, row => this.rowLabels(row), row => cachedRowMeta(row).referenceId);
       this.previewPanel = null;
       this.previewNotice = null;
       this.previewMoveScheduled = false;
@@ -3866,14 +4284,17 @@ SOFTWARE.
         Array.isArray(bridge.query.options.placeholderData) ? bridge.query.options.placeholderData : null;
       if (!items) return null;
       // Rows, hover and the status line ask for this on every paint; rebuild only when the app's list or auth state changes.
-      const owner = verifiedOwner(items);
-      const verified = Boolean(owner && isVerifiedOwner(owner, userId, account));
-      const authKey = JSON.stringify([userId, activeScope, Boolean(requestContext), account, verified]);
       const cached = this.nativeSnapshots.get(items);
-      if (cached && cached.length === items.length && cached.authKey === authKey) return cached.snapshot;
+      if (cached && cached.length === items.length) {
+        const verified = Boolean(cached.cleanOwner && isVerifiedOwner(cached.cleanOwner, userId, account));
+        const authKey = JSON.stringify([userId, activeScope, Boolean(requestContext), account, verified, ownerHydrationGen]);
+        if (cached.authKey === authKey) return cached.snapshot;
+      }
       const clean = items.map(cleanReference).filter(Boolean);
       const cleanOwner = verifiedOwner(clean);
-      if (cleanOwner && userId && requestContext && !isVerifiedOwner(cleanOwner, userId, account)) {
+      const verified = Boolean(cleanOwner && isVerifiedOwner(cleanOwner, userId, account));
+      const authKey = JSON.stringify([userId, activeScope, Boolean(requestContext), account, verified, ownerHydrationGen]);
+      if (cleanOwner && userId && requestContext && !verified) {
         safely(hydrateVerifiedOwners(userId, account).then(added => { if (added) this.schedule(); }));
       }
       const snapshot = createCatalogSnapshot({
@@ -3883,7 +4304,7 @@ SOFTWARE.
         record: { pages: [{ items: clean }] },
         items: clean,
       });
-      this.nativeSnapshots.set(items, { length: items.length, authKey, snapshot });
+      this.nativeSnapshots.set(items, { length: items.length, cleanOwner, authKey, snapshot });
       return snapshot;
     }
 
@@ -3925,32 +4346,37 @@ SOFTWARE.
       return labels;
     }
 
-    rowReference(row, state = null) {
+    rowReference(row, state = null, snapshot = undefined) {
       const caching = this.isActiveScope();
-      const id = rowFiberInfo(row).referenceId;
+      const detail = state?.details?.get(row);
+      const id = detail ? detail.id : cachedRowMeta(row).referenceId;
+      const resolvedSnapshot = caching ? null : (snapshot !== undefined ? snapshot : this.readOnlySnapshot(state));
       if (id) {
         if (caching) {
           if (referencesById.has(id)) return referencesById.get(id);
         } else {
-          const snapshot = this.readOnlySnapshot(state);
-          if (snapshot?.byId.has(id)) return snapshot.byId.get(id);
+          if (resolvedSnapshot?.byId.has(id)) return resolvedSnapshot.byId.get(id);
         }
       } else {
-        const table = caching ? referencesByName : this.readOnlySnapshot(state)?.byName;
+        const table = caching ? referencesByName : resolvedSnapshot?.byName;
         if (table) {
-          for (const label of this.rowLabels(row)) {
+          const labels = detail ? detail.labels : this.rowLabels(row);
+          for (const label of labels) {
             const refs = table.get(label);
             if (refs?.length === 1) return refs[0];
           }
         }
       }
+      if (!cachedRowMeta(row).providerFiber) return null;
       return nativeSelection(row, caching ? activeAccount : (requestContext?.account ?? null), userId)?.reference || null;
     }
 
     findRow(file) {
       for (const state of this.mounted.values()) {
-        const row = [...(state.rowsByFile.get(file) || [])].find(row => row.isConnected);
-        if (row && state.menu.isConnected && row.isConnected) return { row, state };
+        if (!state.menu.isConnected || isClosedPopoverMenu(state.menu)) continue;
+        const rows = state.rowsByFile.get(file);
+        if (!rows) continue;
+        for (const row of rows) if (row.isConnected) return { row, state };
       }
       return null;
     }
@@ -3960,18 +4386,21 @@ SOFTWARE.
         if (state.readOnlyRefs?.size || state.readOnlyByFile?.size) {
           state.readOnlyRefs.clear();
           state.readOnlyByFile.clear();
+          this.pendingAuditNeeded = true;
         }
         state.lastReadOnlySnapshot = null;
-        return;
+        state.readOnlySynced = false;
+        return false;
       }
-      if (!state.rows) return;
+      if (!state.rows) return false;
       const snapshot = this.readOnlySnapshot(state) || null;
-      if (!force && state.lastReadOnlySnapshot === snapshot && state.readOnlyRefs?.size) return;
+      if (!force && state.readOnlySynced && state.lastReadOnlySnapshot === snapshot) return false;
       state.lastReadOnlySnapshot = snapshot;
+      state.readOnlySynced = true;
       state.readOnlyRefs?.clear();
       state.readOnlyByFile?.clear();
       for (const row of state.rows) {
-        const ref = this.rowReference(row, state);
+        const ref = this.rowReference(row, state, snapshot);
         if (!ref) continue;
         state.readOnlyRefs?.set(row, ref);
         for (const file of referenceFiles(ref)) {
@@ -3980,13 +4409,16 @@ SOFTWARE.
           state.readOnlyByFile?.set(file, bucket);
         }
       }
+      this.pendingAuditNeeded = true;
+      return true;
     }
 
     findReadOnlyRow(file) {
       for (const state of this.mounted.values()) {
-        if (!state.menu.isConnected) continue;
-        const row = [...(state.readOnlyByFile?.get(file) || [])].find(r => r.isConnected);
-        if (row) return { row, state, reference: state.readOnlyRefs?.get(row) || null };
+        if (!state.menu.isConnected || isClosedPopoverMenu(state.menu)) continue;
+        const rows = state.readOnlyByFile?.get(file);
+        if (!rows) continue;
+        for (const row of rows) if (row.isConnected) return { row, state, reference: state.readOnlyRefs?.get(row) || null };
       }
       return null;
     }
@@ -4012,40 +4444,14 @@ SOFTWARE.
       image.onerror = () => {
         image.remove();
         delete slot.dataset.refFastIcon;
-        if (readOnly) {
-          try {
-            const [, file] = JSON.parse(record.key);
-            storedThumbnails.misses.add(record.key);
-            storedThumbnails.records.delete(record.key);
-            storedThumbnails.knownKeys.delete(record.key);
-            releaseReadOnlyPending(file);
-          } catch {}
-          return;
-        }
-        if (!this.isActiveScope()) return;
-        let owner, file;
-        try { [owner, file] = JSON.parse(record.key); }
-        catch { return; }
-        if (owner !== activeScope) return;
-        thumbnailMemory.delete(record.key);
-        thumbnailCompleted.delete(record.key);
-        storedThumbnails.records.delete(record.key);
-        storedThumbnails.knownKeys.delete(record.key);
-        inventory.mark(file, 'pending');
-        safely(storage.delete('thumbnails', record.key));
-        for (const job of pendingRequests) {
-          if (job.cachedKey === record.key) { job.checking = false; job.cachedKey = null; }
-        }
-        const source = referenceSources.get(file);
-        if (source && source.transport.scope === activeScope) queueThumbnail(activeScope, file,
-          signal => downloadReference(source.reference, source.transport, signal));
-        scheduleImagePump();
+        thumbnailLoader.invalidateCorrupt(record.key, { readOnly });
       };
       if (image.src !== record.dataUrl) image.src = record.dataUrl;
     }
 
     paintFile(file, record) {
       for (const state of this.mounted.values()) {
+        if (!state.menu.isConnected || isClosedPopoverMenu(state.menu)) continue;
         for (const row of state.rowsByFile.get(file) || []) if (this.visible(row, state.menu)) this.paint(row, record);
       }
     }
@@ -4082,7 +4488,7 @@ SOFTWARE.
           readOnly: true,
           progress: { total: known ? total : null, discovered: total, ready: 0, failed: 0, pending: 0, complete: false },
           matched: state.matched, query: state.input?.value, pages,
-          checkingCache: storage.checkingReads, storageError: storage.lastError,
+          checkingCache: storage.checkingReads, catalogError, storageError: storage.lastError,
         });
         renderUiStatus(state.status, status);
         return;
@@ -4158,6 +4564,7 @@ SOFTWARE.
         box.className = 'ref-fast-preview';
         box.dataset.refFastPreview = '';
         box.setAttribute('role', 'tooltip');
+        if (typeof box.showPopover === 'function') box.setAttribute('popover', 'manual');
         const image = document.createElement('img');
         image.decoding = 'async';
         const caption = document.createElement('div');
@@ -4205,6 +4612,9 @@ SOFTWARE.
         image.src = url;
       } else image.removeAttribute('src');
       box.hidden = false;
+      try {
+        if (typeof box.showPopover === 'function' && !box.matches?.(':popover-open')) box.showPopover();
+      } catch {}
       this.positionHoverPreview(context);
     }
 
@@ -4252,12 +4662,14 @@ SOFTWARE.
         if (cursor) hoverPreview.target.context.cursor = cursor;
         return;
       }
+      const expectedUser = userId;
       this.readOnlyOpener.open({
         key, row, state, cursor,
         closeBefore: () => hoverPreview.close(),
-        canOpen: () => !this.isActiveScope() && row.isConnected && this.visible(row, state.menu),
+        canOpen: () => !this.isActiveScope() && Boolean(expectedUser && userId === expectedUser) &&
+          row.isConnected && this.visible(row, state.menu),
         show: (url, lookup) => hoverPreview.open(key, reference, {
-          row, state, container: state.menu, scope, account, identity: userId,
+          row, state, container: state.menu, scope, account, identity: expectedUser,
           stored: url, cursor: lookup.cursor,
         }),
       });
@@ -4293,10 +4705,17 @@ SOFTWARE.
       });
       container.addEventListener('pointermove', event => event.stopPropagation());
       refresh.addEventListener('click', () => this.refreshList(state));
-      menu.addEventListener('pointerover', event => {
+      const closePreview = () => { this.readOnlyHover = null; hoverPreview.close(); };
+      const menuListeners = [];
+      const listen = (type, fn, options) => {
+        const wrapped = event => { if (this.mounted.get(menu) === state) fn(event); };
+        menu.addEventListener(type, wrapped, options);
+        menuListeners.push([type, wrapped, options]);
+      };
+      listen('pointerover', event => {
         if (event.pointerType !== 'touch') this.previewRow(state, event.target, { x: event.clientX, y: event.clientY });
       });
-      menu.addEventListener('pointermove', event => {
+      listen('pointermove', event => {
         if (event.pointerType === 'touch') return;
         if (this.readOnlyHover?.state === state && this.readOnlyHover.row.contains(event.target)) {
           this.readOnlyHover.cursor = { x: event.clientX, y: event.clientY };
@@ -4311,18 +4730,47 @@ SOFTWARE.
           if (hoverPreview.target) this.positionHoverPreview(hoverPreview.target.context);
         });
       });
-      const closePreview = () => { this.readOnlyHover = null; hoverPreview.close(); };
-      menu.addEventListener('pointerout', event => {
+      listen('pointerout', event => {
         const row = hoverPreview.target?.context.row || this.readOnlyHover?.row;
         if (row && row.contains(event.target) && !row.contains(event.relatedTarget)) closePreview();
       });
-      menu.addEventListener('focusin', event => this.previewRow(state, event.target));
-      menu.addEventListener('focusout', event => {
+      listen('focusin', event => this.previewRow(state, event.target));
+      listen('focusout', event => {
         const row = hoverPreview.target?.context.row || this.readOnlyHover?.row;
         if (row && row.contains(event.target) && !row.contains(event.relatedTarget)) closePreview();
       });
-      menu.addEventListener('keydown', event => { if (event.key === 'Escape') closePreview(); });
-      menu.addEventListener('scroll', () => { closePreview(); this.scheduleMenuPaint(state); }, { passive: true, capture: true });
+      listen('keydown', event => { if (event.key === 'Escape') closePreview(); });
+      listen('scroll', () => { closePreview(); this.scheduleMenuPaint(state); }, { passive: true, capture: true });
+      if (typeof MutationObserver === 'function') {
+        state.textObserver = new MutationObserver(mutations => {
+          let dirty = false;
+          for (const mutation of mutations) {
+            const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
+            if (target?.closest?.('[data-ref-fast-controls], [data-leading-icon-slot="menu"]')) continue;
+            const row = target?.closest?.('[role="menuitem"]');
+            if (row && state.menu.contains(row)) { state.dirtyRows.add(row); dirty = true; }
+          }
+          if (dirty) this.schedule();
+        });
+        state.textObserver.observe(menu, { characterData: true, subtree: true });
+      }
+      state.cleanup = () => {
+        state.textObserver?.disconnect?.();
+        for (const [type, fn, options] of menuListeners) menu.removeEventListener?.(type, fn, options);
+        container.remove?.();
+        clearDomThumbnailOverlays(menu);
+        if (menu.isConnected) {
+          for (const row of menu.querySelectorAll('[role="menuitem"]')) {
+            if (row.hidden) row.hidden = false;
+          }
+        }
+        state.readOnlyRefs?.clear();
+        state.readOnlyByFile?.clear();
+        state.lastReadOnlySnapshot = null;
+        state.readOnlySynced = false;
+        if (this.readOnlyHover?.state === state) this.readOnlyHover = null;
+        if (hoverPreview.target?.context?.state === state) hoverPreview.close();
+      };
       return state;
     }
 
@@ -4338,7 +4786,7 @@ SOFTWARE.
       state.paintScheduled = true;
       const render = () => {
         state.paintScheduled = false;
-        if (!state.menu.isConnected) return;
+        if (this.mounted.get(state.menu) !== state || !state.menu.isConnected || isClosedPopoverMenu(state.menu)) return;
         this.paintVisible(state); scheduleImagePump();
       };
       if (document.hidden) setTimeout(render, 0); else requestAnimationFrame(render);
@@ -4359,23 +4807,25 @@ SOFTWARE.
           safely(storedThumbnails.indexScope(scope));
           const key = JSON.stringify([scope, file]);
           safely(storedThumbnails.load(key).then(record => {
+            if (this.mounted.get(state.menu) !== state || !state.menu.isConnected || isClosedPopoverMenu(state.menu)) return;
             if (record && !this.isActiveScope() && row.isConnected) this.paint(row, record, { readOnly: true });
+            else if (!record && !this.isActiveScope()) releaseReadOnlyPending(file);
           }));
           continue;
         }
-        state.references.set(row, ref);
         const scope = activeScope;
+        if (verifiedOwner([ref]) !== scopeOwner(scope)) continue;
+        state.references.set(row, ref);
         for (const key of referenceFiles(ref)) {
           const bucket = state.rowsByFile.get(key) || new Set(); bucket.add(row); state.rowsByFile.set(key, bucket);
         }
         const key = JSON.stringify([scope, file]);
-        if (verifiedOwner([ref]) === scopeOwner(scope)) {
-          const transport = activeTransport;
-          referenceSources.set(file, { reference: ref, transport });
-          if (!thumbnailMemory.has(key) && !thumbnailFailed.has(key) && !storageWriteFailed) queueThumbnail(scope, file,
-            signal => downloadReference(ref, transport, signal));
-        }
+        const transport = activeTransport;
+        referenceSources.set(file, { reference: ref, transport });
+        if (!thumbnailMemory.has(key) && !thumbnailFailed.has(key) && !storageWriteFailed) queueThumbnail(scope, file,
+          signal => downloadReference(ref, transport, signal));
         safely(cachedThumbnail(key).then(record => {
+          if (this.mounted.get(state.menu) !== state || !state.menu.isConnected || isClosedPopoverMenu(state.menu)) return;
           if (record && activeScope === scope && row.isConnected) this.paint(row, record);
           if (!record && activeScope === scope && row.isConnected && !thumbnailFailed.has(key) && !storageWriteFailed) {
             this.seedExistingThumbnail(row, ref);
@@ -4386,7 +4836,7 @@ SOFTWARE.
 
     seedExistingThumbnail(row, ref) {
       if (!cacheAllowed() || storageWriteFailed) return;
-      if (!activeScope || !ref) return;
+      if (!activeScope || !ref || verifiedOwner([ref]) !== scopeOwner(activeScope)) return;
       const file = referenceFile(ref);
       if (!file) return;
       const key = JSON.stringify([activeScope, file]);
@@ -4430,8 +4880,14 @@ SOFTWARE.
       this.prepareReferenceButtons();
       if (hoverPreview.target && !hoverPreview.current(hoverPreview.target.context)) hoverPreview.close();
       composerMentions.sync();
-      for (const [menu] of this.mounted) {
-        if (!menu.isConnected) this.mounted.delete(menu);
+      let menusChanged = false;
+      for (const [menu, state] of this.mounted) {
+        if (!menu.isConnected || isClosedPopoverMenu(menu)) {
+          state.cleanup?.();
+          if (!state.cleanup) state.textObserver?.disconnect?.();
+          this.mounted.delete(menu);
+          menusChanged = true;
+        }
       }
       if (lastButton && !lastButton.isConnected) lastButton = null;
       nativeBridge.pruneSelection();
@@ -4442,36 +4898,49 @@ SOFTWARE.
         const controlled = Boolean(menu.id && lastButton && lastButton.getAttribute('aria-controls') === menu.id);
         // Only rows rendered for a reference (React key AccountUserId_…~refimage_…) identify the menu;
         // an ancestor reference provider alone also covers unrelated menus in the same image block.
-        const fiberMatched = !state && !controlled && items.some(row => Boolean(rowFiberInfo(row).referenceId));
+        const fiberMatched = !state && !controlled && items.some(row => Boolean(cachedRowMeta(row).referenceId));
         const nameMatched = !state && !controlled && !fiberMatched &&
           !items.some(row => Boolean(reactFiber(row))) && items.some(row => this.rowReference(row));
         if (!state && !controlled && !fiberMatched && !nameMatched) continue;
         if (!state) {
           state = this.addSearch(menu);
+          menusChanged = true;
           // A menu matched only by row names may not be the reference menu, so it never starts caching.
           if (fiberMatched) catalogController.refreshOnOpen();
         }
+        for (const row of state.dirtyRows) rowMetaCache.delete(row);
         state.lastItemCount = items.length;
-        const libraryItems = items.filter(isLibraryMenuItem);
+        const libraryItems = items.filter(row => cachedRowMeta(row).isLibrary);
         const synced = this.rows.sync(state, libraryItems);
-        this.syncReadOnlyRows(state, synced);
+        const readOnlyChanged = this.syncReadOnlyRows(state, synced);
+        if (synced || readOnlyChanged) menusChanged = true;
         if (synced) this.filterRows(state, true);
-        else this.showStatus(state);
+        else {
+          this.showStatus(state);
+          if (readOnlyChanged) this.scheduleMenuPaint(state);
+        }
       }
-      if (activeScope && catalogController.indexed && backgroundCatalogs.get(activeScope)?.servingSnapshot &&
-          backgroundCatalogs.get(activeScope).complete) {
+      if (activeScope && catalogController.indexed &&
+          (catalogController.needsPublish ||
+            ((backgroundCatalogs.get(activeScope)?.servingSnapshot || backgroundCatalogs.get(activeScope)?.publishOnComplete) &&
+              backgroundCatalogs.get(activeScope).complete))) {
         catalogController.publish(catalogController.indexed, activeScope);
       }
-      for (const job of [...pendingRequests]) {
-        const selectedKey = job.kind === 'metadata'
-          ? JSON.stringify([job.scope, job.file, 'metadata'])
-          : JSON.stringify([job.scope, job.file]);
-        // An unmounted preview must not leave a shared query pending forever,
-        // including application requests which did not supply an AbortSignal.
-        if (!this.findRow(job.file) && !selectedImageRequests.has(selectedKey)) job.cancel();
-      }
-      for (const job of [...readOnlyPending]) {
-        if (!this.findReadOnlyRow(job.file)) job.cancel();
+      if (menusChanged || this.pendingAuditNeeded || this.mounted.size === 0) {
+        this.pendingAuditNeeded = false;
+        if (pendingRequests.size || readOnlyPending.size) {
+          for (const job of [...pendingRequests]) {
+            const selectedKey = job.selectedKey || (job.kind === 'metadata'
+              ? JSON.stringify([job.scope, job.file, 'metadata'])
+              : JSON.stringify([job.scope, job.file]));
+            // An unmounted preview must not leave a shared query pending forever,
+            // including application requests which did not supply an AbortSignal.
+            if (!this.findRow(job.file) && !selectedImageRequests.has(selectedKey)) job.cancel();
+          }
+          for (const job of [...readOnlyPending]) {
+            if (!this.findReadOnlyRow(job.file)) job.cancel();
+          }
+        }
       }
       scheduleImagePump();
     }
@@ -4531,7 +5000,7 @@ SOFTWARE.
           width:24px; height:24px; border-radius:50%; object-fit:cover; pointer-events:none; max-width:none; max-height:none;
           background:var(--main-surface-primary,#fff); z-index:1; }
         [data-ref-fast-mention-icon] { position:absolute; z-index:1; object-fit:cover; pointer-events:none; margin:0; padding:0; border:0; max-width:none; max-height:none; }
-        .ref-fast-preview { position:fixed; z-index:2147483647; pointer-events:none; box-sizing:border-box;
+        .ref-fast-preview { position:fixed; inset:auto; margin:0; z-index:2147483647; pointer-events:none; box-sizing:border-box;
           width:min(280px,calc(100vw - 16px)); max-width:calc(100vw - 16px); max-height:calc(100vh - 16px); overflow:hidden;
           padding:10px; border:1px solid #8886; border-radius:12px; box-shadow:0 8px 32px #0004;
           background:var(--main-surface-primary,#fff); color:var(--text-primary,#111); font:13px/1.4 sans-serif; }
@@ -4569,13 +5038,21 @@ SOFTWARE.
           if (target?.closest('[data-ref-fast-controls], [data-ref-fast-preview], [data-leading-icon-slot="menu"]')) continue;
           if (composerMentions.ignores(mutation, target)) continue;
           const row = target?.closest('[role="menuitem"]');
-          if (row) for (const state of this.mounted.values()) if (state.menu.contains(row)) state.dirtyRows.add(row);
+          if (row && (mutation.type === 'childList' || mutation.attributeName === 'aria-label')) {
+            for (const state of this.mounted.values()) if (state.menu.contains(row)) state.dirtyRows.add(row);
+          }
           changed = true;
         }
         if (changed) this.schedule();
       });
       this.observer.observe(document.body, { childList: true, subtree: true, attributes: true,
         attributeFilter: ['aria-label', 'aria-expanded', 'aria-controls', 'data-state', 'aria-selected', 'aria-current', 'data-prompt-link-href'] });
+      document.addEventListener('toggle', event => {
+        const target = event.target;
+        if (target instanceof Element && (target.matches?.('[role="menu"]') || target.querySelector?.('[role="menu"]'))) {
+          this.schedule();
+        }
+      }, true);
       document.addEventListener('load', event => {
         const image = event.target;
         if (!(image instanceof HTMLImageElement) || image.hasAttribute('data-ref-fast-thumbnail')) return;
@@ -4586,11 +5063,29 @@ SOFTWARE.
           if (ref) this.seedExistingThumbnail(row, ref);
         }
       }, true);
+      let startupPruneTimer = null;
+      const startupPruneKey = 'reference-menu-fast-prune-v1';
+      const startupPruneIntervalMs = 6 * HOUR;
+      const startupPruneDue = (now = Date.now()) => {
+        try {
+          const last = Number(window.localStorage?.getItem(startupPruneKey));
+          return !(Number.isFinite(last) && last <= now && now - last < startupPruneIntervalMs);
+        } catch { return true; }
+      };
+      if (startupPruneDue()) {
+        startupPruneTimer = setTimeout(() => {
+          startupPruneTimer = null;
+          const now = Date.now();
+          if (!startupPruneDue(now)) return;
+          try { window.localStorage?.setItem(startupPruneKey, String(now)); } catch {}
+          safely(storage.pruneCatalogs());
+          safely(pruneThumbnails());
+          safely(hoverPreview.cache.prune());
+        }, 3000);
+        startupPruneTimer?.unref?.();
+      }
       window.addEventListener('resize', () => { hoverPreview.close(); for (const state of this.mounted.values()) this.scheduleMenuPaint(state); });
-      window.addEventListener('pagehide', () => { hoverPreview.close(); hoverPreview.cache.clear(); void accessWrites.flush(); });
-      safely(storage.pruneCatalogs());
-      safely(pruneThumbnails());
-      safely(hoverPreview.cache.prune());
+      window.addEventListener('pagehide', () => { clearTimeout(startupPruneTimer); startupPruneTimer = null; hoverPreview.close(); hoverPreview.cache.clear(); void accessWrites.flush(); });
       this.schedule();
     }
   }
@@ -4598,6 +5093,12 @@ SOFTWARE.
   const verifiedOwners = new Map();
   const ownerHydrations = new Map();
   const hydratedOwnerBuckets = new Set();
+  let ownerHydrationGen = 0;
+  function resetOwnerHydrations() {
+    ownerHydrationGen += 1;
+    hydratedOwnerBuckets.clear();
+    ownerHydrations.clear();
+  }
   function ownerScopeBucketKey(identity, account = null) {
     return JSON.stringify([identity, account ?? null]);
   }
@@ -4616,9 +5117,10 @@ SOFTWARE.
     if (hydratedOwnerBuckets.has(bucketKey)) return Promise.resolve(false);
     const existing = ownerHydrations.get(bucketKey);
     if (existing) return existing;
+    const gen = ownerHydrationGen;
     const expectedAccount = account || 'server-verified';
     const pending = storage.request('catalogs', 'readonly', table => table.getAll()).then(records => {
-      if (userId !== identity) return false;
+      if (userId !== identity || gen !== ownerHydrationGen) return false;
       let added = false;
       for (const record of records || []) {
         if (!validCatalogRecord(record, { expectedIdentity: identity })) continue;
@@ -4656,6 +5158,7 @@ SOFTWARE.
       this.indexedScopes = new Map();
       this.knownKeys = new Set();
       this.misses = new RecentMisses();
+      this.generation = 0;
     }
     peek(key) {
       const memory = thumbnailMemory.get(key);
@@ -4669,8 +5172,13 @@ SOFTWARE.
       if (!scope) return Promise.resolve(false);
       const existing = this.indexedScopes.get(scope);
       if (existing) return existing;
+      const gen = this.generation;
+      const range = scopeKeyRange(scope);
       const pending = storage.request('thumbnails', 'readonly', table =>
-        typeof table.getAllKeys === 'function' ? table.getAllKeys() : table.getAll()).then(entries => {
+        typeof table.getAllKeys === 'function'
+          ? (range === undefined ? table.getAllKeys() : table.getAllKeys(range))
+          : (range === undefined ? table.getAll() : table.getAll(range))).then(entries => {
+        if (gen !== this.generation || this.indexedScopes.get(scope) !== pending) return false;
         for (const entry of entries || []) {
           if (typeof entry === 'string') {
             if (scopeOwner(entry) === scope && !this.misses.has(entry)) this.knownKeys.add(entry);
@@ -4705,13 +5213,20 @@ SOFTWARE.
       if (this.misses.has(key)) return Promise.resolve(null);
       const pending = this.lookups.get(key);
       if (pending) return pending;
+      const gen = this.generation;
       const lookup = storage.get('thumbnails', key).catch(() => null).then(record => {
-        this.lookups.delete(key);
-        if (!record || record.key !== key || userId !== expectedUser ||
+        const current = this.lookups.get(key) === lookup;
+        if (current) this.lookups.delete(key);
+        if (!current || gen !== this.generation || userId !== expectedUser) return null;
+        if (!record || record.key !== key ||
             (record.identity && record.identity !== expectedUser) || !usableThumbnail(record)) {
           this.records.delete(key);
           this.knownKeys.delete(key);
           this.misses.add(key);
+          try {
+            const parsed = JSON.parse(key);
+            if (Array.isArray(parsed) && parsed[1]) releaseReadOnlyPending(parsed[1]);
+          } catch {}
           return null;
         }
         this.knownKeys.add(key);
@@ -4724,6 +5239,9 @@ SOFTWARE.
     }
     deleteScope(scope) {
       this.indexedScopes.delete(scope);
+      for (const key of this.lookups.keys()) {
+        if (scopeOwner(key) === scope) this.lookups.delete(key);
+      }
       for (const key of this.records.keys()) {
         if (scopeOwner(key) === scope) this.records.delete(key);
       }
@@ -4732,6 +5250,8 @@ SOFTWARE.
       }
     }
     clear() {
+      this.generation += 1;
+      this.lookups.clear();
       this.records.clear();
       this.indexedScopes.clear();
       this.knownKeys.clear();
@@ -4745,9 +5265,21 @@ SOFTWARE.
     constructor() {
       this.open = false;
       this.covers = new WeakMap();      // host element → { img, key }
+      this.hostMeta = new WeakMap();    // host element → { isPill, href, id, owner, file }
       this.skipped = new WeakSet();     // hosts that are not references
+      this.paintScheduled = false;
       this.storedMisses = new RecentMisses();
       this.storedOpener = new StoredPreviewOpener(this.storedMisses);
+    }
+    schedulePaint() {
+      if (this.paintScheduled) return;
+      this.paintScheduled = true;
+      const run = () => {
+        this.paintScheduled = false;
+        this.paintIcons();
+      };
+      if (document.hidden || typeof requestAnimationFrame !== 'function') setTimeout(run, 0);
+      else requestAnimationFrame(run);
     }
     get storedLookup() { return this.storedOpener.lookup; }
     set storedLookup(value) { this.storedOpener.lookup = value; }
@@ -4825,7 +5357,8 @@ SOFTWARE.
         key, row: found.row,
         closeBefore: closeMention,
         canOpen: () => found.row.isConnected && mentionHighlighted(found.row) &&
-          userId === identity && (requestContext?.account ?? null) === account,
+          userId === identity && (requestContext?.account ?? null) === account &&
+          !(hoverPreview.target && !hoverPreview.target.context.mention && hoverPreview.current(hoverPreview.target.context)),
         show: url => hoverPreview.open(key, reference, {
           row: found.row, container: mentionContainer(found), scope, account, identity, stored: url,
           cursor: null, mention: true, nativeImage: false,
@@ -4842,47 +5375,89 @@ SOFTWARE.
       return pointers ? { id, owner, pointers } : null;
     }
 
+    cachedHostReference(host, isPill, pillHref, currentId) {
+      const cached = this.hostMeta.get(host);
+      if (cached && cached.isPill === isPill &&
+          (isPill ? cached.href === pillHref : cached.id === currentId)) {
+        return cached;
+      }
+      const reference = this.reference(host, isPill, pillHref);
+      const file = reference ? referenceFile(reference.pointers) : null;
+      const meta = reference && file
+        ? { isPill, href: pillHref, id: reference.id, owner: reference.owner, file }
+        : { isPill, href: pillHref, id: currentId || null, owner: null, file: null };
+      if (isPill || file) this.hostMeta.set(host, meta);
+      return meta;
+    }
+
     // ChatGPT keeps @-suggestion icons in a 50-entry cache. With more than 50 icon rows mounted, every new icon
     // evicts another and that row re-creates its own, forever, so icons flicker. Cover each reference icon with
     // this script's stored 48px thumbnail (memory or disk, read-only). The app's own icons stay underneath.
     paintIcons() {
+      const stale = [];
+      const planned = [];
       for (const host of document.querySelectorAll(`${MENTION_SECTIONS} [data-list-navigation-item], ${REFERENCE_PILL}`)) {
         if (this.skipped.has(host)) continue;
         const existing = this.covers.get(host);
         const isPill = host.matches(REFERENCE_PILL);
         const pillHref = isPill ? host.getAttribute('data-prompt-link-href') : null;
+        const currentId = isPill ? null : mentionReferenceId(host);
         if (existing?.img.isConnected && existing.owner && this.ownerScope(existing.owner) === existing.scope &&
-            (isPill ? existing.href === pillHref : existing.id === mentionReferenceId(host))) {
+            (isPill ? existing.href === pillHref : existing.id === currentId)) {
           continue;
         }
-        const box = mentionIconBox(host);
-        if (!box) continue; // An off-screen placeholder row has no icon yet.
-        const reference = this.reference(host, isPill, pillHref);
-        const file = reference ? referenceFile(reference.pointers) : null;
-        if (!file) {
-          if (existing) { existing.img.remove(); this.covers.delete(host); }
-          if (!isPill && !mentionReferenceId(host)) this.skipped.add(host);
+        const glyph = host.querySelector('img:not([data-ref-fast-mention-icon]), svg');
+        if (!glyph) {
+          if (existing) { stale.push(existing.img); this.covers.delete(host); }
+          continue; // An off-screen placeholder row has no icon yet.
+        }
+        const meta = this.cachedHostReference(host, isPill, pillHref, currentId);
+        if (!meta?.file) {
+          if (existing) { stale.push(existing.img); this.covers.delete(host); }
+          if (!isPill && !currentId) this.skipped.add(host);
           continue;
         }
-        const scope = this.ownerScope(reference.owner);
+        const scope = this.ownerScope(meta.owner);
         if (!scope) {
-          if (existing) { existing.img.remove(); this.covers.delete(host); }
+          if (existing) { stale.push(existing.img); this.covers.delete(host); }
           if (userId && requestContext) {
             safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(added => { if (added) schedule(); }));
           }
           continue;
         }
-        const key = JSON.stringify([scope, file]);
+        const key = JSON.stringify([scope, meta.file]);
         if (existing?.key === key && existing.img.isConnected) {
           existing.href = pillHref;
-          existing.id = reference.id;
-          existing.owner = reference.owner;
+          existing.id = meta.id;
+          existing.owner = meta.owner;
           existing.scope = scope;
           continue;
         }
-        if (existing) { existing.img.remove(); this.covers.delete(host); }
+        if (existing) { stale.push(existing.img); this.covers.delete(host); }
         const url = this.thumbnail(key);
-        if (url) this.cover(host, box, key, url, { href: pillHref, id: reference.id, owner: reference.owner, scope });
+        if (!url) continue;
+        const box = mentionIconBox(host);
+        if (!box) continue;
+        const measured = this.measureCover(host, box, key, url, { href: pillHref, id: meta.id, owner: meta.owner, scope });
+        if (measured) planned.push(measured);
+      }
+      // Write pass 1: remove stale covers and insert new overlays without interleaved layout reads.
+      for (const img of stale) img.remove();
+      const placed = [];
+      for (const plan of planned) {
+        const item = this.applyCover(plan);
+        if (item) placed.push(item);
+      }
+      // Read pass 2: measure all newly placed overlays in one pass.
+      const adjustments = [];
+      for (const item of placed) {
+        const adj = this.measureAdjustment(item);
+        if (adj) adjustments.push(adj);
+      }
+      // Write pass 2: apply offset corrections in one pass.
+      for (const adj of adjustments) {
+        adj.img.style.left = `${adj.left}px`;
+        adj.img.style.top = `${adj.top}px`;
       }
     }
 
@@ -4893,58 +5468,80 @@ SOFTWARE.
       return null;
     }
 
-    cover(host, box, key, url, meta = {}) {
+    measureCover(host, box, key, url, meta = {}) {
       const hostRect = host.getBoundingClientRect(), rect = box.getBoundingClientRect();
-      if (!hostRect.width || !rect.width || !rect.height) return;
+      if (!hostRect.width || !rect.width || !rect.height) return null;
       const scaleX = box.offsetWidth > 0 ? rect.width / box.offsetWidth : (host.offsetWidth > 0 ? hostRect.width / host.offsetWidth : 1);
       const scaleY = box.offsetHeight > 0 ? rect.height / box.offsetHeight : (host.offsetHeight > 0 ? hostRect.height / host.offsetHeight : scaleX);
       const anchor = host.getClientRects?.()[0] || hostRect;
-      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      const needsRelative = getComputedStyle(host).position === 'static';
+      const clientLeft = host.clientLeft || 0;
+      const clientTop = host.clientTop || 0;
+      const appImage = host.querySelector('img:not([data-ref-fast-mention-icon])');
+      const radius = appImage ? getComputedStyle(appImage).borderRadius : '';
+      return {
+        host, key, url, meta, rect, scaleX, scaleY, anchor,
+        needsRelative, clientLeft, clientTop,
+        shaped: Boolean(appImage), radius: radius || '9999px',
+        hasClientRects: typeof host.getClientRects === 'function',
+      };
+    }
+
+    applyCover(plan) {
+      const { host, key, url, meta, rect, scaleX, scaleY, anchor, needsRelative, clientLeft, clientTop, shaped, radius, hasClientRects } = plan;
+      if (needsRelative) host.style.position = 'relative';
       const img = document.createElement('img');
       img.dataset.refFastMentionIcon = '';
       img.alt = '';
       img.setAttribute('aria-hidden', 'true');
       img.decoding = 'async';
       img.src = url;
-      let left = (rect.left - anchor.left) / scaleX - (host.clientLeft || 0);
-      let top = (rect.top - anchor.top) / scaleY - (host.clientTop || 0);
+      const left = (rect.left - anchor.left) / scaleX - clientLeft;
+      const top = (rect.top - anchor.top) / scaleY - clientTop;
       Object.assign(img.style, {
         left: `${left}px`,
         top: `${top}px`,
         width: `${rect.width / scaleX}px`,
         height: `${rect.height / scaleY}px`,
+        borderRadius: radius,
       });
       img.onerror = () => {
         img.remove();
         if (this.covers.get(host)?.img === img) this.covers.delete(host);
-        storedThumbnails.misses.add(key);
-        storedThumbnails.records.delete(key);
-        storedThumbnails.knownKeys.delete(key);
-        if (activeScope && scopeOwner(key) === activeScope) {
-          thumbnailMemory.delete(key);
-          thumbnailCompleted.delete(key);
-          safely(storage.delete('thumbnails', key));
-        }
+        const isActive = Boolean(activeScope && activeTransport?.scope === activeScope && scopeOwner(key) === activeScope);
+        thumbnailLoader.invalidateCorrupt(key, { readOnly: !isActive });
       };
       // Mark before inserting so the observer ignores this host's own icon churn and our insertion.
-      const cover = { img, key, shaped: false, href: meta.href ?? null, id: meta.id ?? null, owner: meta.owner ?? null, scope: meta.scope ?? null };
+      const cover = { img, key, shaped, href: meta.href ?? null, id: meta.id ?? null, owner: meta.owner ?? null, scope: meta.scope ?? null };
       this.covers.set(host, cover);
-      this.shape(host, cover);
       host.append(img);
-      if (typeof host.getClientRects === 'function') {
-        const placed = img.getBoundingClientRect();
-        if (placed.width > 0 && Math.abs(placed.width - rect.width) <= 2 && Math.abs(placed.height - rect.height) <= 2) {
-          const dx = rect.left - placed.left;
-          const dy = rect.top - placed.top;
-          if (Math.abs(dx) > 0.25 || Math.abs(dy) > 0.25) {
-            left += dx / scaleX;
-            top += dy / scaleY;
-            img.style.left = `${left}px`;
-            img.style.top = `${top}px`;
-          }
+      statistics.mentionIconOverlays += 1;
+      return { img, rect, left, top, scaleX, scaleY, hasClientRects };
+    }
+
+    measureAdjustment(item) {
+      if (!item.hasClientRects) return null;
+      const placed = item.img.getBoundingClientRect();
+      if (placed.width > 0 && Math.abs(placed.width - item.rect.width) <= 2 && Math.abs(placed.height - item.rect.height) <= 2) {
+        const dx = item.rect.left - placed.left;
+        const dy = item.rect.top - placed.top;
+        if (Math.abs(dx) > 0.25 || Math.abs(dy) > 0.25) {
+          return { img: item.img, left: item.left + dx / item.scaleX, top: item.top + dy / item.scaleY };
         }
       }
-      statistics.mentionIconOverlays += 1;
+      return null;
+    }
+
+    cover(host, box, key, url, meta = {}) {
+      const plan = this.measureCover(host, box, key, url, meta);
+      if (!plan) return;
+      const item = this.applyCover(plan);
+      if (!item) return;
+      const adj = this.measureAdjustment(item);
+      if (adj) {
+        adj.img.style.left = `${adj.left}px`;
+        adj.img.style.top = `${adj.top}px`;
+      }
     }
   }
 
@@ -5014,7 +5611,7 @@ SOFTWARE.
   let readOnlyCatalog = null;
   let storageWriteFailed = false;
   let storageWriteConnectionOnly = false;
-  const readOnlyPending = new Set();
+  const readOnlyPending = new IndexedPendingSet();
   function holdReadOnlyRequest(file, signal, perform) {
     return new Promise((resolve, reject) => {
       const job = { file, signal, settled: false, perform };
@@ -5038,9 +5635,8 @@ SOFTWARE.
     });
   }
   function releaseReadOnlyPending(file) {
-    for (const job of [...readOnlyPending]) {
-      if (file === undefined || job.file === file) job.release();
-    }
+    const jobs = file === undefined ? [...readOnlyPending] : [...readOnlyPending.getByFile(file)];
+    for (const job of jobs) job.release();
   }
   function cancelReadOnlyPending() {
     for (const job of [...readOnlyPending]) job.cancel();
@@ -5052,6 +5648,9 @@ SOFTWARE.
       if (menuController.previewPanel) {
         const { box, image } = menuController.previewPanel;
         box.hidden = true;
+        try {
+          if (typeof box.hidePopover === 'function' && box.matches?.(':popover-open')) box.hidePopover();
+        } catch {}
         image.onload = null;
         image.onerror = null;
         image.removeAttribute('src');
@@ -5060,7 +5659,7 @@ SOFTWARE.
     current: context => (context.stored
       ? (Boolean(userId && context.identity === userId) && (!requestContext || (requestContext.account ?? null) === context.account))
       : activeScope === context.scope && activeTransport?.scope === context.scope) &&
-      context.container.isConnected && visible(context.row, context.container) && (!context.mention || mentionHighlighted(context.row)),
+      context.container.isConnected && !isClosedPopoverMenu(context.container) && visible(context.row, context.container) && (!context.mention || mentionHighlighted(context.row)),
   });
   // Read-only lookup of a stored large preview; shown through the same bounded in-memory object URL cache.
   async function storedPreviewUrl(key) {
@@ -5075,7 +5674,8 @@ SOFTWARE.
     return memory.put(key, record.blob, record.savedAt);
   }
   const previewLoader = new PreviewLoader({ cache: hoverPreview.cache, queue: downloads,
-    load: downloadReference, scope: () => activeScope, changed: updateProgress });
+    load: downloadReference, scope: () => activeScope,
+    hasShared: key => thumbnailLoader.sharedImages.has(key), changed: updateProgress });
 
   let requestContext = null;
   let identitySequence = 0;
@@ -5092,44 +5692,53 @@ SOFTWARE.
       keys: () => Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i)),
     },
     start: async (context, signal) => {
-      const response = await window.fetch(new URL(LIST_PATH, location.origin).href,
-        { headers: new Headers(context.headers), credentials: 'include', signal });
-      if (!response.ok) throw new Error('Reference cache startup failed');
+      const headers = () => new Headers(
+        requestContext && (requestContext.account ?? null) === (context.account ?? null)
+          ? requestContext.headers
+          : context.headers
+      );
+      const run = () => window.fetch(new URL(LIST_PATH, location.origin).href,
+        { headers: headers(), credentials: 'include', signal });
+      let response = await run();
+      if (response.ok && !activeScope && !signal?.aborted && !catalogError) response = await run();
+      if (!response.ok || !activeScope) throw new Error('Reference cache startup failed');
     },
-    cancel: () => {
+    cancel: ({ failed = false } = {}) => {
       catalogEpoch++;
+      pendingBootstrap?.controller?.abort();
+      pendingBootstrap = null;
       for (const session of backgroundCatalogs.values()) session.controller.abort();
-      setScope(null);
+      backgroundCatalogs.clear();
+      setScope(null, { preserveCatalogError: failed });
       thumbnailLoader.sharedImages.clear();
       updateProgress();
     },
     changed: updateProgress,
   });
   storage.onReconnect = () => {
-    if (storageWriteFailed && !storageWriteConnectionOnly &&
-        thumbnailLoader.lastWriteErrorDb && storage.closedDbs.has(thumbnailLoader.lastWriteErrorDb)) {
-      storageWriteConnectionOnly = true;
-    }
-    if (previewLoader.paused && !previewLoader.paused.cacheConnectionFailure &&
-        previewLoader.paused.cacheStorageDb && storage.closedDbs.has(previewLoader.paused.cacheStorageDb)) {
-      previewLoader.paused.cacheConnectionFailure = true;
-    }
     storedThumbnails.indexedScopes.clear();
     storedThumbnails.knownKeys.clear();
     storedThumbnails.misses.clear();
-    hydratedOwnerBuckets.clear();
+    resetOwnerHydrations();
+    if (userId && requestContext) {
+      safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(added => { if (added) schedule(); }));
+    }
     menuController.readOnlyPreviewMisses.clear();
     composerMentions.storedMisses.clear();
     thumbnailCache.reloadAfterReconnect();
-    thumbnailLoader.resumeAfterReconnect();
-    previewLoader.resumeAfterReconnect();
+    thumbnailLoader.resumeAfterReconnect(storage.closedDbs);
+    previewLoader.resumeAfterReconnect(storage.closedDbs);
     if (!storageWriteFailed) thumbnailLoader.lastWriteErrorDb = null;
     updateProgress();
   };
   function cacheAllowed() {
     return cacheSession.running && cacheSession.chatId === chatIdFor(location.href);
   }
-  function syncChatRoute() { cacheSession.route(location.href); }
+  function syncChatRoute() {
+    const previousChat = cacheSession.chatId;
+    cacheSession.route(location.href);
+    if (cacheSession.chatId !== previousChat && !activeScope) catalogError = false;
+  }
   function syncTransportAuth(api, account) {
     if (requestContext && (requestContext.account ?? null) === (account ?? null)) {
       api?.setAuthorization?.(requestContext.headers.get('Authorization'));
@@ -5157,13 +5766,27 @@ SOFTWARE.
     });
   }
 
-  function dropCatalogScope(scope, { local = false } = {}) {
+  function abortPendingBootstrap(match) {
+    if (!pendingBootstrap || !match(pendingBootstrap)) return;
+    catalogEpoch += 1;
+    const stale = pendingBootstrap;
+    pendingBootstrap = null;
+    stale.controller?.abort();
+  }
+
+  function dropCatalogScope(scope, { local = false, abortBootstrap = true } = {}) {
     catalogController.invalidations.set(scope, (catalogController.invalidations.get(scope) || 0) + 1);
-    hydratedOwnerBuckets.clear();
+    if (abortBootstrap && pendingBootstrap) {
+      let accountKey = null;
+      try { accountKey = JSON.parse(scope)[1] ?? null; } catch {}
+      if (accountKey) abortPendingBootstrap(entry => accountKey === (entry.account || 'server-verified'));
+    }
+    resetOwnerHydrations();
     if (readOnlyCatalog?.scope === scope) readOnlyCatalog = null;
     if (scope === activeScope) {
       verifiedAt = 0;
       catalogController.indexed = null;
+      catalogController.needsPublish = true;
     }
     storedThumbnails.deleteScope(scope);
     catalogs.delete(scope);
@@ -5171,12 +5794,8 @@ SOFTWARE.
     backgroundCatalogs.get(scope)?.controller.abort();
     backgroundCatalogs.delete(scope);
     if (local && scope === activeScope) {
-      hoverPreview.close();
-      hoverPreview.cache.clear();
-      inventory.reset();
-      catalogError = false;
-      storageWriteFailed = false;
-      storageWriteConnectionOnly = false;
+      resetActivePipeline({ releaseScope: scope });
+      updateProgress();
     }
   }
 
@@ -5184,6 +5803,24 @@ SOFTWARE.
   channel?.addEventListener('message', event => {
     if (event.data?.type === 'invalidate' && typeof event.data.scope === 'string') {
       dropCatalogScope(event.data.scope, { local: false });
+    } else if (event.data?.type === 'saved' && typeof event.data.scope === 'string') {
+      const savedScope = event.data.scope;
+      resetOwnerHydrations();
+      catalogs.delete(savedScope);
+      if (readOnlyCatalog?.scope === savedScope) readOnlyCatalog = null;
+      storedThumbnails.indexedScopes.delete(savedScope);
+      if (userId && requestContext) {
+        safely(hydrateVerifiedOwners(userId, requestContext.account ?? null).then(added => { if (added) schedule(); }));
+      }
+      if (savedScope === activeScope) {
+        safely(loadCatalog(savedScope, true).then(rec => {
+          if (rec && activeScope === savedScope) {
+            catalogController.needsPublish = true;
+            catalogController.publish(rec, savedScope);
+          }
+        }));
+      }
+      if (savedScope === activeScope || !activeScope) schedule();
     }
   });
 
@@ -5192,42 +5829,56 @@ SOFTWARE.
   }
 
 
-  function setScope(scope) {
-    if (scope) readOnlyCatalog = null;
-    if (activeScope !== scope) {
+  function clearDomThumbnailOverlays(root = null) {
+    if (root) {
+      for (const image of root.querySelectorAll('[data-ref-fast-thumbnail]')) image.remove();
+      for (const slot of root.querySelectorAll('[data-ref-fast-icon]')) delete slot.dataset.refFastIcon;
+      return;
+    }
+    for (const state of mountedMenus.values()) clearDomThumbnailOverlays(state.menu);
+    for (const icon of document.querySelectorAll('[data-ref-fast-mention-icon]')) icon.remove();
+  }
+
+  function resetActivePipeline({ releaseScope = null, preserveCatalogError = false } = {}) {
+    hoverPreview.close();
+    hoverPreview.cache.clear();
+    previewLoader.reset();
+    inventory.reset();
+    clearReferenceIndex();
+    thumbnailLoader.reset({ releaseScope });
+    if (!preserveCatalogError) catalogError = false;
+  }
+
+  function resetUiAndBridge({ clearHover = true } = {}) {
+    if (clearHover) {
       hoverPreview.close();
       hoverPreview.cache.clear();
-      previewLoader.reset();
-      thumbnailLoader.sharedImages.clear();
+    }
+    menuController.readOnlyHover = null;
+    nativeBridge.selection?.controller.abort();
+    nativeBridge.selection = null;
+    nativeBridge.bypassUntil = 0;
+    cancelReadOnlyPending();
+    clearDomThumbnailOverlays();
+  }
+
+  function setScope(scope, { preserveCatalogError = false } = {}) {
+    if (scope) readOnlyCatalog = null;
+    else if (!preserveCatalogError) catalogError = false;
+    if (activeScope !== scope) {
+      resetActivePipeline({ preserveCatalogError });
       activeTransport = null;
       void accessWrites.flush();
-      inventory.reset();
-      clearReferenceIndex();
-      referenceSources.clear();
-      catalogError = false;
-      storageWriteFailed = false; storageWriteConnectionOnly = false;
-      nativeBridge.selection?.controller.abort();
-      nativeBridge.selection = null;
       for (const work of backgroundCatalogs.values()) work.controller.abort();
       backgroundCatalogs.clear();
-      nativeBridge.bypassUntil = 0;
       verifiedAt = 0;
-      thumbnailLoader.pendingQueue.clear();
-      for (const task of thumbnailTasks.values()) task.controller.abort();
-      thumbnailTasks.clear();
-      thumbnailCompleted.clear();
-      thumbnailFailed.clear();
-      thumbnailLoader.storageFailed.clear();
-      for (const job of pendingRequests) job.cancel();
-      cancelReadOnlyPending();
-      for (const state of mountedMenus.values()) {
-        for (const image of state.menu.querySelectorAll('[data-ref-fast-thumbnail]')) image.remove();
-        for (const slot of state.menu.querySelectorAll('[data-ref-fast-icon]')) delete slot.dataset.refFastIcon;
-      }
-      for (const icon of document.querySelectorAll('[data-ref-fast-mention-icon]')) icon.remove();
+      resetUiAndBridge({ clearHover: false });
       activeScope = scope;
+      if (!scope) activeAccount = null;
       catalogController.indexed = null;
+      catalogController.needsPublish = false;
       thumbnailCache.activate(scope);
+      if (scope) safely(previewLoader.preloadScope(scope));
     }
   }
 
@@ -5239,16 +5890,39 @@ SOFTWARE.
   // Catalogs are keyed by the reference owner (AccountUserId_…), not by the /me user id, so a reference
   // mutation is matched to stored catalogs through the account and the verified identity.
   async function invalidateAccountCatalogs(account) {
-    const scopes = new Set();
-    if (activeScope && (account === null || activeAccount === account)) scopes.add(activeScope);
+    const expectedUser = userId;
+    const startedAt = Date.now();
+    abortPendingBootstrap(entry => account === null || entry.account === account);
+    const immediate = new Set();
+    if (activeScope && (account === null || activeAccount === account)) immediate.add(activeScope);
     const stored = account || 'server-verified';
-    const records = [...catalogController.records.values(),
-      ...(await storage.request('catalogs', 'readonly', table => table.getAll()).catch(() => []) || [])];
-    for (const record of records) {
-      try { if (userId && record.identity === userId && JSON.parse(record.key)[1] === stored) scopes.add(record.key); }
+    if (readOnlyCatalog?.scope && (!expectedUser || readOnlyCatalog.identity === expectedUser)) {
+      try { if (JSON.parse(readOnlyCatalog.scope)[1] === stored) immediate.add(readOnlyCatalog.scope); } catch {}
+    }
+    for (const record of catalogController.records.values()) {
+      try { if (expectedUser && record.identity === expectedUser && JSON.parse(record.key)[1] === stored) immediate.add(record.key); }
       catch { /* Ignore malformed records. */ }
     }
-    for (const scope of scopes) await invalidate(scope);
+    // Synchronously drop in-memory scopes before returning the mutation response so immediate refetches miss cache.
+    const deletions = [];
+    for (const scope of immediate) {
+      dropCatalogScope(scope, { local: true });
+      deletions.push(storage.delete('catalogs', scope).catch(() => {}));
+      channel?.postMessage({ type: 'invalidate', scope });
+    }
+    const extra = new Set();
+    const persisted = await storage.request('catalogs', 'readonly', table => table.getAll()).catch(() => []) || [];
+    if (!expectedUser || userId !== expectedUser) { await Promise.all(deletions); return; }
+    for (const record of persisted) {
+      try {
+        if (record.identity === expectedUser && JSON.parse(record.key)[1] === stored &&
+            !immediate.has(record.key) && (record.savedAt || 0) <= startedAt) {
+          extra.add(record.key);
+        }
+      } catch { /* Ignore malformed records. */ }
+    }
+    for (const scope of extra) deletions.push(invalidate(scope, { abortBootstrap: false }));
+    await Promise.all(deletions);
   }
 
   // A completed collection can still serve pages; only a failed or cancelled one cannot.
@@ -5263,22 +5937,30 @@ SOFTWARE.
   function clearUserSession(credentialSequence, { clearIdentity = false } = {}) {
     appliedCredentials = Math.max(appliedCredentials, credentialSequence);
     identityAuth = null;
+    pendingBootstrap?.controller?.abort();
     pendingBootstrap = null;
     verifiedOwners.clear();
-    ownerHydrations.clear();
-    hydratedOwnerBuckets.clear();
+    resetOwnerHydrations();
     catalogController.records.clear();
     collectedPageCounts.clear();
+    catalogEpoch += 1;
     if (clearIdentity) userId = null;
-    else catalogEpoch += 1;
     readOnlyCatalog = null;
     pendingCatalogRoot = null;
-    cancelReadOnlyPending();
     storedThumbnails.clear();
-    for (const icon of document.querySelectorAll('[data-ref-fast-mention-icon]')) icon.remove();
-    if (!clearIdentity) setScope(null);
-    nativeBridge.selection?.controller.abort();
-    nativeBridge.selection = null;
+    const hadActiveScope = activeScope !== null;
+    setScope(null);
+    if (!hadActiveScope) resetUiAndBridge();
+    menuController.readOnlyHover = null;
+    menuController.readOnlyPreviewMisses.clear();
+    composerMentions.storedLookup = null;
+    composerMentions.storedMisses.clear();
+    for (const state of mountedMenus.values()) {
+      state.readOnlyRefs?.clear();
+      state.readOnlyByFile?.clear();
+      state.lastReadOnlySnapshot = null;
+      state.readOnlySynced = false;
+    }
     cacheSession.credentials(null);
     requestContext = null;
   }
@@ -5299,8 +5981,11 @@ SOFTWARE.
         userId = next;
         if (changedUser) clearUserSession(request.credentialSequence, { clearIdentity: false });
       }
-      identityAuth = request.headers.get('Authorization') || null;
-      observeCredentials(request.headers, request.credentialSequence);
+      const meAuth = request.headers.get('Authorization') || null;
+      if (meAuth) identityAuth = meAuth;
+      observeCredentials(request.headers, !requestContext && request.headers.has('Authorization')
+        ? Math.max(request.credentialSequence, appliedCredentials)
+        : request.credentialSequence);
       publishCredentials();
       safely(hydrateVerifiedOwners(userId, request.headers.get('ChatGPT-Account-ID') ?? null).then(added => { if (added) schedule(); }));
       return response;
@@ -5316,7 +6001,11 @@ SOFTWARE.
     const reqAuth = request.headers.get('Authorization') || null;
     if (!reqAuth) return true;
     const contextAuth = requestContext?.headers.get('Authorization') || null;
-    if (identityAuth && reqAuth !== identityAuth && reqAuth !== contextAuth) return false;
+    if (identityAuth) {
+      if (reqAuth !== identityAuth && reqAuth !== contextAuth) return false;
+    } else if (contextAuth && reqAuth !== contextAuth) {
+      return false;
+    }
     return true;
   }
 
@@ -5333,20 +6022,36 @@ SOFTWARE.
     const epoch = catalogEpoch, identity = userId;
     const cached = await catalogController.cachedForAccount(account, identity);
     // A cache read must not switch back to an account superseded while it was pending.
-    if (epoch !== catalogEpoch || identity !== userId) return request.perform();
+    if (identity !== userId || !cacheAllowed()) return request.perform();
+    if (epoch !== catalogEpoch) {
+      if (cached && activeScope === cached.key && activeAccount === account && catalogController.records.get(cached.key)) {
+        return serveCatalog(catalogController.records.get(cached.key), request.signal);
+      }
+      if ((pendingBootstrap && pendingBootstrap.account === account && pendingBootstrap.identity === identity) ||
+          (activeScope && activeAccount === account)) return null;
+      return request.perform();
+    }
     if (!cached) return null;
     // A click-triggered refresh may have finished while the cache read was pending.
     const snapshot = catalogController.records.get(cached.key) || cached;
+    if (activeScope !== cached.key || activeAccount !== account) catalogEpoch += 1;
     setScope(cached.key);
     activeAccount = account;
-    activeTransport = {
-      scope: cached.key,
-      api: syncTransportAuth(referenceTransport(originalFetch, request.input, request.init, location.origin), account),
-      identity,
-      provisional: Boolean(snapshot.provisional),
-    };
+    if (!activeTransport || activeTransport.scope !== cached.key) {
+      activeTransport = {
+        scope: cached.key,
+        api: syncTransportAuth(referenceTransport(originalFetch, request.input, request.init, location.origin), account),
+        identity,
+        provisional: Boolean(snapshot.provisional),
+      };
+    } else {
+      syncTransportAuth(activeTransport.api, account);
+      activeTransport.identity = identity;
+      activeTransport.provisional = Boolean(snapshot.provisional);
+    }
     if (catalogController.indexed !== snapshot) {
       catalogController.indexed = snapshot;
+      collectedPageCounts.set(cached.key, snapshot.pages.length);
       registerReferences(cached.key, snapshot.pages.flatMap(page => page.items), true);
     }
     if (snapshot === cached) safely(catalogController.refreshIfDue(activeTransport)?.done);
@@ -5356,25 +6061,33 @@ SOFTWARE.
   // Verify the first page live, switch to its owner scope and hand the rest to the cache worker.
   async function bootstrapCatalog(request, account) {
     const { signal } = request;
-    const epoch = ++catalogEpoch;
+    const epoch = ++catalogEpoch, expectedUser = userId;
+    catalogError = false;
     if (activeScope && activeAccount !== account) setScope(null);
     let releaseCatalog;
     const barrier = new Promise(resolve => { releaseCatalog = resolve; });
     catalogBarrier = barrier;
     let resolveBootstrap;
     const bootstrapDone = new Promise(resolve => { resolveBootstrap = resolve; });
-    const entry = { account, identity: userId, promise: bootstrapDone };
+    const bootstrapController = new AbortController();
+    const sessionSignal = cacheSession.controller?.signal;
+    const onSessionAbort = () => bootstrapController.abort();
+    if (sessionSignal) {
+      if (sessionSignal.aborted) bootstrapController.abort();
+      else sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
+    }
+    const entry = { account, identity: expectedUser, promise: bootstrapDone, controller: bootstrapController };
     pendingBootstrap = entry;
     try {
       const api = syncTransportAuth(referenceTransport(originalFetch, request.input, request.init, location.origin), account);
       // This bootstrap belongs to the cache worker, not to the popup's signal.
       // Closing the popup must not cancel verification or the remaining pages.
-      const firstResponse = await boundedImage(s => api.list(null, s), CONFIG.requestTimeoutSeconds * 1000, cacheSession.controller?.signal);
-      if (epoch !== catalogEpoch) return firstResponse;
+      const firstResponse = await boundedImage(s => api.list(null, s), CONFIG.requestTimeoutSeconds * 1000, bootstrapController.signal);
+      if (epoch !== catalogEpoch || userId !== expectedUser || !cacheAllowed()) return firstResponse;
       const fail = () => { setScope(null); catalogError = true; updateProgress(); return firstResponse; };
       if (!firstResponse.ok) return fail();
       const firstBody = await firstResponse.clone().json();
-      if (epoch !== catalogEpoch) return firstResponse;
+      if (epoch !== catalogEpoch || userId !== expectedUser || !cacheAllowed()) return firstResponse;
       const items = Array.isArray(firstBody.items) ? firstBody.items : null;
       const owner = items ? verifiedOwner(items) : null;
       if (items && items.length && !owner) return fail();
@@ -5387,23 +6100,33 @@ SOFTWARE.
         recordVerifiedOwner(userId, account, owner);
         const provisionalScope = scopeKey(userId, account || 'server-verified');
         if (provisionalScope && provisionalScope !== currentScope) {
-          dropCatalogScope(provisionalScope, { local: false });
+          dropCatalogScope(provisionalScope, { local: false, abortBootstrap: false });
           safely(storage.delete('catalogs', provisionalScope));
         }
       }
       setScope(currentScope);
       activeAccount = account;
-      activeTransport = { scope: currentScope, api: syncTransportAuth(api, account), identity: userId, provisional: !owner };
+      if (!activeTransport || activeTransport.scope !== currentScope) {
+        activeTransport = { scope: currentScope, api: syncTransportAuth(api, account), identity: userId, provisional: !owner };
+      } else {
+        syncTransportAuth(activeTransport.api, account);
+        activeTransport.identity = userId;
+        activeTransport.provisional = !owner;
+      }
+      const scopeInv = catalogController.invalidations.get(currentScope) || 0;
       let cached = await loadCatalog(currentScope, false);
-      if (cached && JSON.stringify(cached.pages[0]?.items) !== JSON.stringify((firstBody.items || []).map(cleanReference))) {
-        await invalidate(currentScope);
+      if ((catalogController.invalidations.get(currentScope) || 0) !== scopeInv) cached = null;
+      if (cached && (JSON.stringify(cached.pages[0]?.items) !== JSON.stringify((firstBody.items || []).map(cleanReference)) ||
+          (cached.pages[0]?.next_cursor ?? null) !== (firstBody.next_cursor ?? null))) {
+        await invalidate(currentScope, { abortBootstrap: false });
         cached = null;
       }
-      if (epoch !== catalogEpoch || activeTransport?.scope !== currentScope) return firstResponse;
+      if (epoch !== catalogEpoch || userId !== expectedUser || !cacheAllowed() || activeTransport?.scope !== currentScope) return firstResponse;
       verifiedAt = Date.now();
       if (cached) {
         registerReferences(currentScope, cached.pages.flatMap(page => page.items), true);
         catalogController.indexed = cached;
+        collectedPageCounts.set(currentScope, cached.pages.length);
         safely(catalogController.refreshIfDue(activeTransport, firstBody)?.done);
         return serveCatalog(cached, signal);
       }
@@ -5417,6 +6140,7 @@ SOFTWARE.
       // Internal cancellation, timeouts or an unexpected body must not fail the app's own request.
       return request.perform();
     } finally {
+      sessionSignal?.removeEventListener('abort', onSessionAbort);
       if (catalogBarrier === barrier) catalogBarrier = null;
       releaseCatalog();
       if (pendingBootstrap === entry) pendingBootstrap = null;
@@ -5424,12 +6148,15 @@ SOFTWARE.
     }
   }
 
-  function resolveCatalogRoot(work) {
-    const pending = Promise.resolve().then(work);
-    pendingCatalogRoot = pending;
-    return pending.finally(() => {
-      if (pendingCatalogRoot === pending) pendingCatalogRoot = null;
-    });
+  async function resolveCatalogRoot(work) {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    pendingCatalogRoot = gate;
+    try { return await work(); }
+    finally {
+      if (pendingCatalogRoot === gate) pendingCatalogRoot = null;
+      release();
+    }
   }
 
   // Outside a caching chat (a new chat, Spaces file views, …) the app still loads every reference page in sequence;
@@ -5440,17 +6167,22 @@ SOFTWARE.
     if (request.url.searchParams.get('cursor') !== null || !(await requestIdentityTrusted(request)) || !userId) return request.perform();
     const epoch = catalogEpoch, identity = userId;
     const account = request.headers.get('ChatGPT-Account-ID') ?? null;
-    const record = await resolveCatalogRoot(() => catalogController.cachedForAccount(account, identity).catch(() => null));
+    const record = await resolveCatalogRoot(async () => {
+      const found = await catalogController.cachedForAccount(account, identity).catch(() => null);
+      if (cacheAllowed() || !found || epoch !== catalogEpoch || identity !== userId) return found;
+      request.signal?.throwIfAborted();
+      const items = found.pages.flatMap(page => page.items);
+      readOnlyCatalog = createCatalogSnapshot({ scope: found.key, account, identity, record: found, items });
+      for (const state of mountedMenus.values()) {
+        menuController.syncReadOnlyRows(state);
+        showStatus(state);
+        scheduleMenuPaint(state);
+      }
+      return found;
+    });
     if (cacheAllowed()) return handleCatalogList(request);
     if (!record || epoch !== catalogEpoch || identity !== userId) return request.perform();
     request.signal?.throwIfAborted();
-    const items = record.pages.flatMap(page => page.items);
-    readOnlyCatalog = createCatalogSnapshot({ scope: record.key, account, identity, record, items });
-    for (const state of mountedMenus.values()) {
-      menuController.syncReadOnlyRows(state);
-      showStatus(state);
-      scheduleMenuPaint(state);
-    }
     statistics.storedCatalogServes += 1;
     return jsonResponse(catalogBody(record));
   }
@@ -5473,11 +6205,14 @@ SOFTWARE.
     }
     if (!cacheAllowed()) return serveCatalogReadOnly(request);
     signal?.throwIfAborted();
+    const expectedUser = userId;
+    const stillActive = () => cacheAllowed() && userId === expectedUser && syncRequestIdentityTrusted(request);
     const cursor = url.searchParams.get('cursor');
     const account = request.headers.get('ChatGPT-Account-ID');
     if (cursor === null) {
       const stored = await serveStoredCatalog(request, account);
       if (stored) return stored;
+      if (!stillActive()) return request.perform();
     }
     const recent = activeScope && activeAccount === account &&
       fresh({ savedAt: verifiedAt }, CONFIG.catalogVerificationMinutes * 60 * 1000);
@@ -5486,29 +6221,44 @@ SOFTWARE.
     if (recent) {
       const reuseScope = activeScope;
       const ready = await loadCatalog(reuseScope);
+      if (!stillActive()) return request.perform();
       if (ready && activeScope === reuseScope && activeAccount === account) return serveCatalog(ready, signal);
       if (servesPages(session)) return waitCatalogPageOrPerform(session, null, signal, request);
     }
-    if (pendingBootstrap && pendingBootstrap.account === account && pendingBootstrap.identity === userId) {
+    if (pendingBootstrap && pendingBootstrap.account === account && pendingBootstrap.identity === expectedUser) {
       await pendingBootstrap.promise.catch(() => null);
       signal?.throwIfAborted();
+      if (!stillActive()) return request.perform();
       const coalesced = activeScope && activeAccount === account ? backgroundCatalogs.get(activeScope) : null;
       const coalescedScope = activeScope;
       const ready = coalescedScope && activeAccount === account ? await loadCatalog(coalescedScope).catch(() => null) : null;
+      if (!stillActive()) return request.perform();
       if (ready && activeScope === coalescedScope && activeAccount === account) return serveCatalog(ready, signal);
       if (servesPages(coalesced)) return waitCatalogPageOrPerform(coalesced, null, signal, request);
     }
+    if (!stillActive()) return request.perform();
     return bootstrapCatalog(request, account);
   }
 
   function menusNeedSync(file) {
-    if (mountedMenus.size === 0 && [...document.querySelectorAll('[role="menu"]')].some(menu => !isClosedPopoverMenu(menu))) return true;
+    let connectedCount = 0;
     for (const state of mountedMenus.values()) {
-      if (!state.menu.isConnected) continue;
+      if (!state.menu.isConnected || isClosedPopoverMenu(state.menu)) continue;
+      connectedCount += 1;
+      if (state.dirtyRows?.size || state.dirtyIds?.size || state.dirtyNames?.size) return true;
       if (state.lastItemCount !== undefined) {
         if (state.menu.querySelectorAll('[role="menuitem"]').length !== state.lastItemCount) return true;
       } else if (file && !state.rowsByFile?.has?.(file) && !state.readOnlyByFile?.has?.(file) &&
           state.menu.querySelectorAll('[role="menuitem"]').length !== state.rows.length) return true;
+    }
+    if (connectedCount === 0 && [...document.querySelectorAll('[role="menu"]')].some(menu => !isClosedPopoverMenu(menu))) return true;
+    return false;
+  }
+
+  function hasDirtyMountedMenus() {
+    for (const state of mountedMenus.values()) {
+      if (!state.menu.isConnected || isClosedPopoverMenu(state.menu)) continue;
+      if (state.dirtyRows?.size || state.dirtyIds?.size || state.dirtyNames?.size) return true;
     }
     return false;
   }
@@ -5521,8 +6271,13 @@ SOFTWARE.
     const referenceOpen = mountedMenus.size > 0 || lastButton?.getAttribute('aria-expanded') === 'true';
     if (!cacheAllowed()) {
       if (referenceOpen && pendingCatalogRoot) await waitUpTo(pendingCatalogRoot, 5000);
-      if (menusNeedSync(file)) updateMenus();
-      const hit = menuController.findReadOnlyRow(file);
+      if (request.signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
+      if (cacheAllowed() || Date.now() < nativeBridge.bypassUntil) return null;
+      let hit = hasDirtyMountedMenus() ? null : menuController.findReadOnlyRow(file);
+      if (!hit && menusNeedSync(file)) {
+        updateMenus();
+        hit = menuController.findReadOnlyRow(file);
+      }
       if (!hit) return null;
       const roCanonical = hit.reference ? referenceFile(hit.reference) : null;
       if (hit.reference && roCanonical && roCanonical !== file) return null;
@@ -5531,16 +6286,22 @@ SOFTWARE.
       const key = JSON.stringify([scope, file]);
       if (!(await storedThumbnails.hasScopeKey(key))) return null;
       if (request.signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
-      if (cacheAllowed() || Date.now() < nativeBridge.bypassUntil || !menuController.findReadOnlyRow(file)) return null;
+      if (storedThumbnails.misses.has(key) || cacheAllowed() || Date.now() < nativeBridge.bypassUntil || !menuController.findReadOnlyRow(file)) return null;
       return holdReadOnlyRequest(file, request.signal, detachedDownload(originalFetch, request.input, request.init));
     }
     if (referenceOpen && catalogBarrier) await waitUpTo(catalogBarrier, 5000);
-    if (menusNeedSync(file)) updateMenus();
-    const hit = findRow(file);
+    if (request.signal?.aborted) throw new DOMException('Request cancelled', 'AbortError');
+    if (!cacheAllowed() || Date.now() < nativeBridge.bypassUntil) return null;
+    let hit = hasDirtyMountedMenus() ? null : findRow(file);
+    if (!hit && menusNeedSync(file)) {
+      updateMenus();
+      hit = findRow(file);
+    }
     if (activeScope && hit && !storageWriteFailed) {
       const ref = hit.state.references.get(hit.row) || menuController.rowReference(hit.row, hit.state);
       const canonical = ref ? referenceFile(ref) : null;
       if (ref && canonical && canonical !== file) return null;
+      if (ref && verifiedOwner([ref]) !== scopeOwner(activeScope)) return null;
       const perform = detachedDownload(originalFetch, request.input, request.init);
       const source = kind === 'metadata' ? referenceSources.get(file) : null;
       const download = kind === 'metadata'
@@ -5562,7 +6323,7 @@ SOFTWARE.
       if (missing === cacheSession.chatId) cacheSession.deleted(missing);
     }
     if (response.ok && method !== 'GET' && url.pathname.startsWith(LIST_PATH)) {
-      safely(invalidateAccountCatalogs(request.headers.get('ChatGPT-Account-ID')));
+      await waitUpTo(invalidateAccountCatalogs(request.headers.get('ChatGPT-Account-ID')).catch(() => {}), 500);
     }
   }
 
@@ -5574,7 +6335,7 @@ SOFTWARE.
     syncChatRoute();
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
     const headers = effectiveRequestHeaders(input, init);
-    const signal = init && 'signal' in init ? init.signal : (input instanceof Request ? input.signal : undefined);
+    const signal = init?.signal !== undefined ? init.signal : (input instanceof Request ? input.signal : undefined);
     const request = { input, init, url, method, headers, signal,
       credentialSequence: ++credentialRequests, perform: () => originalFetch(input, init) };
 
@@ -5631,7 +6392,8 @@ SOFTWARE.
     if (button) {
       lastButton = button;
       const controls = button.getAttribute('aria-controls');
-      const opening = button.getAttribute('aria-expanded') !== 'true' && !(controls && document.getElementById(controls));
+      const controlledMenu = controls ? document.getElementById(controls) : null;
+      const opening = button.getAttribute('aria-expanded') !== 'true' && !(controlledMenu && !isClosedPopoverMenu(controlledMenu));
       if (opening) catalogController.refreshOnOpen();
     }
   }, true);
@@ -5645,9 +6407,9 @@ SOFTWARE.
 
   // Small diagnostics for local verification. Reference names, credentials and URLs are not exposed here.
   Object.defineProperty(window, '__referenceMenuFastStatus', {
-    value: () => ({ ...statistics, version: '1.0.4', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
+    value: () => ({ ...statistics, version: '1.0.5', menuCount: mountedMenus.size, waitingImages: pendingRequests.size,
       windowBlurReleases: focusGate.windowBlurReleases, hoverPreviewOpen: Boolean(hoverPreview.target), hoverPreviewCached: hoverPreview.cache.entries.size,
-      backgroundQueued: downloads.size + thumbnailLoader.pendingQueue.size, activeDownloads: downloads.active,
+      backgroundQueued: downloads.size + thumbnailLoader.pendingQueue.size + previewLoader.pendingQueue.size, activeDownloads: downloads.active,
       activeBackgroundDownloads: downloads.activeBackground,
       thumbnailsReady: inventory.summary().ready, thumbnailsFailed: inventory.summary().failed,
       thumbnailProgress: inventory.summary(), catalogFetchFailed: catalogError, cacheStorageFailed: storageWriteFailed,
